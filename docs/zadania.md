@@ -7,7 +7,7 @@ Bramka po każdym zadaniu: `make check` (ruff + pyright + pytest).
 
 ## Z1 — Szkielet projektu
 
-**Zakres:** pyproject (extra [gpu] z nvidia-ml-py), src/vramq/__init__.py, cli.py z --version, Makefile, CI (Ubuntu+macOS, bez GPU), ruff/pyright.
+**Zakres:** pyproject (extra [gpu] z nvidia-ml-py), src/vramq/__init__.py, cli.py z --version, Makefile, CI (Ubuntu+macOS, bez GPU), ruff/pyright. Dev extras: pytest, pytest-cov, ruff, pyright. Console script: vramq.
 
 **Akceptacja:** `pip install -e .` + `vramq --version`; `make check` zielone; CI macOS nie importuje NVML.
 

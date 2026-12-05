@@ -5,14 +5,14 @@ PY ?= python3
 check: lint type test
 
 fmt:
-	ruff format .
+	$(PY) -m ruff format .
 
 lint:
-	ruff format --check
-	ruff check .
+	$(PY) -m ruff format --check
+	$(PY) -m ruff check .
 
 type:
-	pyright
+	$(PY) -m pyright
 
 test:
-	pytest -q
+	$(PY) -m pytest -q
