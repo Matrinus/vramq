@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import vramq
+
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 
@@ -24,7 +26,8 @@ def test_version_flag_prints_version() -> None:
     result = run_cli("--version")
 
     assert result.returncode == 0
-    assert result.stdout == "vramq 0.1.0\n"
+    # Derived, not hardcoded: the release bump must not break this test.
+    assert result.stdout == f"vramq {vramq.__version__}\n"
 
 
 def test_no_arguments_prints_usage_to_stdout() -> None:
