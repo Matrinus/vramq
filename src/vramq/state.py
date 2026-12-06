@@ -1,0 +1,352 @@
+"""State document and locking for vramq.
+
+State lives in one JSON document guarded by an ``flock`` on ``state.lock``.
+A live reservation is identified by its own ``run/<id>.lock`` file: the kernel
+drops that lock when the process dies, so a free lock file is the authoritative
+signal that a reservation is orphaned.  PIDs are stored for display only.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import fcntl
+import json
+import logging
+import os
+import secrets
+import time
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TypedDict
+
+CURRENT_VERSION = 1
+DEFAULT_LOCK_TIMEOUT = 5.0
+
+logger = logging.getLogger(__name__)
+
+
+class StateVersionError(RuntimeError):
+    """The state file was written by a newer, unsupported version."""
+
+
+class StateLockTimeout(RuntimeError):
+    """The state or reservation lock could not be acquired in time."""
+
+
+class Reservation(TypedDict):
+    id: str
+    pid: int
+    vram_mb: int
+    exclusive: bool
+    priority: int
+    seq: int
+    command: list[str]
+    started_at: str
+
+
+class Waiter(TypedDict):
+    id: str
+    pid: int
+    vram_mb: int
+    exclusive: bool
+    priority: int
+    seq: int
+    command: list[str]
+    since: str
+
+
+class State(TypedDict):
+    version: int
+    next_seq: int
+    updated_at: str
+    reservations: dict[str, Reservation]
+    waiters: dict[str, Waiter]
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso(ts: datetime) -> str:
+    return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stamp(ts: datetime) -> str:
+    return ts.strftime("%Y%m%dT%H%M%S")
+
+
+def _empty_state() -> State:
+    return State(
+        version=CURRENT_VERSION,
+        next_seq=1,
+        updated_at=_iso(_now()),
+        reservations={},
+        waiters={},
+    )
+
+
+def _acquire(fd: int, timeout: float, path: Path) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise StateLockTimeout(
+                    f"timed out after {timeout:.1f}s waiting for {path}"
+                ) from None
+            time.sleep(0.01)
+
+
+@contextlib.contextmanager
+def _exclusive(path: Path, *, timeout: float) -> Iterator[int]:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _acquire(fd, timeout, path)
+        try:
+            yield fd
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+class StateStore:
+    """Read-modify-write access to one ``state.json`` under ``VRAMQ_HOME``."""
+
+    def __init__(self, home: Path | None = None) -> None:
+        raw = home if home is not None else os.environ.get("VRAMQ_HOME", "~/.cache/vramq")
+        self.home = Path(raw).expanduser()
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.home, 0o700)
+        self.run_dir = self.home / "run"
+        self.run_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.run_dir, 0o700)
+        self._state_path = self.home / "state.json"
+        self._lock_path = self.home / "state.lock"
+
+    @property
+    def lock_timeout(self) -> float:
+        raw = os.environ.get("VRAMQ_LOCK_TIMEOUT")
+        if raw is None:
+            return DEFAULT_LOCK_TIMEOUT
+        try:
+            return float(raw)
+        except ValueError:
+            logger.warning("ignoring invalid VRAMQ_LOCK_TIMEOUT=%r", raw)
+            return DEFAULT_LOCK_TIMEOUT
+
+    def read(self) -> State:
+        with _exclusive(self._lock_path, timeout=self.lock_timeout):
+            state = self._load()
+            if self._prune(state):
+                state["updated_at"] = _iso(_now())
+                self._write(state)
+            return state
+
+    def mutate(self, fn: Callable[[State], None]) -> State:
+        with _exclusive(self._lock_path, timeout=self.lock_timeout):
+            state = self._load()
+            self._prune(state)
+            before = copy.deepcopy(state)
+            fn(state)
+            self._prune(state)
+            if _content(state) == _content(before):
+                return state
+            state["updated_at"] = _iso(_now())
+            self._write(state)
+            return state
+
+    def add_reservation(
+        self,
+        *,
+        pid: int,
+        vram_mb: int,
+        exclusive: bool,
+        priority: int,
+        command: list[str],
+    ) -> Reservation:
+        created: list[Reservation] = []
+
+        def fn(state: State) -> None:
+            reservation = Reservation(
+                id=self._new_id(state),
+                pid=pid,
+                vram_mb=vram_mb,
+                exclusive=exclusive,
+                priority=priority,
+                seq=state["next_seq"],
+                command=list(command),
+                started_at=_iso(_now()),
+            )
+            state["next_seq"] += 1
+            state["reservations"][reservation["id"]] = reservation
+            created.append(reservation)
+
+        self.mutate(fn)
+        return created[0]
+
+    def remove_reservation(self, rid: str) -> None:
+        def fn(state: State) -> None:
+            state["reservations"].pop(rid, None)
+
+        self.mutate(fn)
+
+    def add_waiter(
+        self,
+        *,
+        pid: int,
+        vram_mb: int,
+        exclusive: bool,
+        priority: int,
+        command: list[str],
+    ) -> Waiter:
+        created: list[Waiter] = []
+
+        def fn(state: State) -> None:
+            waiter = Waiter(
+                id=self._new_id(state),
+                pid=pid,
+                vram_mb=vram_mb,
+                exclusive=exclusive,
+                priority=priority,
+                seq=state["next_seq"],
+                command=list(command),
+                since=_iso(_now()),
+            )
+            state["next_seq"] += 1
+            state["waiters"][waiter["id"]] = waiter
+            created.append(waiter)
+
+        self.mutate(fn)
+        return created[0]
+
+    def remove_waiter(self, wid: str) -> None:
+        def fn(state: State) -> None:
+            state["waiters"].pop(wid, None)
+
+        self.mutate(fn)
+
+    @contextlib.contextmanager
+    def hold(self, rid: str) -> Iterator[None]:
+        """Hold ``run/<id>.lock`` for the whole lifetime of the block."""
+        with _exclusive(self.run_dir / f"{rid}.lock", timeout=self.lock_timeout):
+            yield
+
+    def _new_id(self, state: State) -> str:
+        while True:
+            rid = f"{_stamp(_now())}-{secrets.token_hex(3)}"
+            if rid not in state["reservations"] and rid not in state["waiters"]:
+                return rid
+
+    def _load(self) -> State:
+        try:
+            raw = self._state_path.read_bytes()
+        except FileNotFoundError:
+            return _empty_state()
+        try:
+            doc = json.loads(raw)
+            _validate(doc)
+        except ValueError as exc:
+            return self._recover(raw, str(exc))
+        return doc
+
+    def _recover(self, raw: bytes, reason: str) -> State:
+        backup = self.home / f"state.json.corrupt-{_stamp(_now())}"
+        if backup.exists():
+            backup = self.home / f"state.json.corrupt-{_stamp(_now())}-{os.getpid()}"
+        backup.write_bytes(raw)
+        os.chmod(backup, 0o600)
+        logger.warning(
+            "state file %s is unreadable (%s); backed up to %s and reset",
+            self._state_path,
+            reason,
+            backup,
+        )
+        state = _empty_state()
+        self._write(state)
+        return state
+
+    def _prune(self, state: State) -> bool:
+        """Drop reservations whose lock file exists but nobody holds it.
+
+        A missing lock file means the reservation has not started holding yet
+        (``add_reservation`` is always followed by ``hold``), so it is kept.
+        """
+        removed = False
+        for rid in list(state["reservations"]):
+            lock_path = self.run_dir / f"{rid}.lock"
+            if not lock_path.exists():
+                continue
+            try:
+                fd = os.open(lock_path, os.O_RDWR)
+            except FileNotFoundError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            try:
+                del state["reservations"][rid]
+                removed = True
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+        return removed
+
+    def _write(self, state: State) -> None:
+        payload = json.dumps(state, sort_keys=True, indent=2) + "\n"
+        tmp = self.home / "state.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._state_path)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
+            raise
+        dir_fd = os.open(self.home, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            # Some filesystems reject fsync on directories; the rename is still atomic.
+            pass
+        finally:
+            os.close(dir_fd)
+
+
+def _content(state: State) -> dict[str, object]:
+    return {key: value for key, value in state.items() if key != "updated_at"}
+
+
+def _validate(doc: object) -> None:
+    if not isinstance(doc, dict):
+        raise ValueError("state is not a JSON object")
+    version = doc.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError("state has no integer version")
+    if version > CURRENT_VERSION:
+        raise StateVersionError(
+            f"state version {version} is newer than supported version {CURRENT_VERSION}"
+        )
+    if version != CURRENT_VERSION:
+        raise ValueError(f"unsupported state version {version}")
+    for key in ("reservations", "waiters"):
+        if key not in doc:
+            doc[key] = {}
+        elif not isinstance(doc[key], dict):
+            raise ValueError(f"state field {key!r} is not an object")
+    if "next_seq" not in doc:
+        doc["next_seq"] = 1
+    elif isinstance(doc["next_seq"], bool) or not isinstance(doc["next_seq"], int):
+        raise ValueError("state field 'next_seq' is not an integer")
+    if not isinstance(doc.get("updated_at"), str):
+        doc["updated_at"] = _iso(_now())
