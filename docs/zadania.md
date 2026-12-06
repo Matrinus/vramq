@@ -133,9 +133,83 @@ po testach; `kill -9` na trzymającym `hold()` procesie prowadzi do prune'a przy
 
 ## Z3 — gpu.py — trzy providery
 
-**Zakres:** NvmlProvider (nvmlDeviceGetComputeRunningProcesses_v3, fallback v2/v1), SmiProvider (parse nvidia-smi), FakeProvider (VRAMQ_FAKE_GPU). Protokół: total_mb, free_mb, external_mb, name.
+**Model danych (`src/vramq/gpu.py`):**
 
-**Akceptacja:** FakeProvider deterministyczny; SmiProvider parsuje 3 próbki realnego outputu; brak GPU → czytelny błąd, exit 3.
+```python
+@dataclass(frozen=True)
+class Gpu:
+    name: str
+    total_mb: int
+    free_mb: int
+    external_mb: int        # VRAM zajęty przez procesy, których nie znamy
+    external_known: bool    # False, gdy nie da się odczytać per-proces
+
+class ProviderUnavailable(RuntimeError): ...   # z listą prób w treści
+class GpuConfigError(RuntimeError): ...        # złe VRAMQ_FAKE_GPU
+```
+
+**Providery (wszystkie mają `name: str` i `read() -> Gpu`):**
+
+| provider | źródło | `external_mb` |
+|---|---|---|
+| `fake` | `VRAMQ_FAKE_GPU="TOTAL,FREE[,EXTERNAL]"` (opcjonalnie `NAME` jako czwarte pole) | z trzeciego pola, domyślnie 0, `external_known=True` |
+| `nvml` | `pynvml` (extra `[gpu]`), urządzenie 0 | suma `usedGpuMemory` z `nvmlDeviceGetComputeRunningProcesses_v3`, fallback `_v2`, potem bez sufiksu, **pomijając własny PID**; brak funkcji → `external_known=False`, `external_mb=0` |
+| `smi` | `nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits` + `--query-compute-apps=pid,used_memory`, `LC_ALL=C`, timeout 5 s, `shell=False` | suma `used_memory` aplikacji o PID ≠ własny; błąd drugiego wywołania → `external_known=False` |
+
+- Wybór: `auto` = `fake` (jeśli `VRAMQ_FAKE_GPU` ustawione) → `nvml` → `smi`; nic nie działa →
+  `ProviderUnavailable` z treścią `no GPU provider available: fake (VRAMQ_FAKE_GPU not set);
+  nvml (No module named 'pynvml'); smi (nvidia-smi not found)`.
+- Jawny provider, który nie działa → `ProviderUnavailable` (bez cichego spadania na inny).
+- Import `vramq.gpu` nie importuje `pynvml` ani nie uruchamia `nvidia-smi`.
+- Więcej niż jedno GPU w `nvidia-smi` → `ProviderUnavailable("smi: multi-GPU is not supported yet")` —
+  lepiej odmówić niż zsumować i skłamać.
+- `pynvml` zwraca nazwę jako `bytes` albo `str` → zawsze `str`.
+
+**Fixture'y (dokładnie te treści, `tests/fixtures/smi/`):**
+
+`single.txt`:
+```
+NVIDIA GeForce RTX 5060 Ti, 16311, 15980
+```
+`single_apps.txt`:
+```
+41234, 2400
+41235, 512
+```
+`multi.txt`:
+```
+NVIDIA GeForce RTX 4090, 24564, 24000
+NVIDIA GeForce RTX 3060, 12288, 12000
+```
+`apps_crash.txt` — nie istnieje; test symuluje niezerowy exit.
+
+**Testy — `tests/test_gpu.py`:**
+
+| # | przypadek | oczekiwanie |
+|---|---|---|
+| 1 | fake `12000,8000` | total 12000, free 8000, external 0, `external_known=True` |
+| 2 | fake `12000,8000,3000,Test GPU` | external 3000, name `Test GPU` |
+| 3 | fake `abc` | `GpuConfigError` z nazwą zmiennej |
+| 4 | smi `single.txt` + `single_apps.txt` | total 16311, free 15980, external 2400+512 |
+| 5 | smi `multi.txt` | `ProviderUnavailable`, treść o multi-GPU |
+| 6 | smi: binarki brak (`FileNotFoundError`) | `ProviderUnavailable` |
+| 7 | smi: exit 1 ze stderr `ERR!` | `ProviderUnavailable` z fragmentem stderr |
+| 8 | smi: drugie wywołanie pada | `external_known=False`, `external_mb=0`, reszta poprawna |
+| 9 | nvml: wstrzyknięty moduł atrapy, 2 procesy (jeden nasz PID) | external = suma obcego, własny pominięty |
+| 10 | nvml: atrapa bez `_v3` i `_v2` | działa przez wersję bez sufiksu |
+| 11 | nvml: atrapa bez żadnej funkcji procesów | `external_known=False` |
+| 12 | `auto` bez niczego | `ProviderUnavailable`, treść wymienia wszystkie trzy próby |
+| 13 | `auto` z `VRAMQ_FAKE_GPU` i atrapą nvml | wygrywa fake |
+| 14 | import `vramq.gpu` | `pynvml` nie w `sys.modules`, żadne `subprocess.run` nie wołane |
+
+Atrapy NVML wstrzykiwane przez parametr konstruktora (`module=`), nie przez `sys.modules`
+— testy nie mogą zależeć od kolejności.
+
+**Czego NIE robić w Z3:** żadnej admisji (Z4), żadnego CLI, żadnego czytania `state.json`,
+żadnego cache'owania snapshotów, żadnych nowych zależności runtime.
+
+**Akceptacja:** 14 wierszy zielonych; `make check`; `python -c "import vramq.gpu"` nie ładuje
+`pynvml`; na Macu bez GPU `vramq` nie może się wywalić na imporcie.
 
 ## Z4 — admission.py
 
