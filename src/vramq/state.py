@@ -114,6 +114,36 @@ def _exclusive(path: Path, *, timeout: float) -> Iterator[int]:
         os.close(fd)
 
 
+def _pid_alive(pid: object) -> bool:
+    """Best-effort liveness check; a PID reused by another process reads as alive."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _orphaned(lock_path: Path, pid: object) -> bool:
+    """True when nobody holds the reservation's lock file."""
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except FileNotFoundError:
+        return not _pid_alive(pid)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(fd)
+
+
 class StateStore:
     """Read-modify-write access to one ``state.json`` under ``VRAMQ_HOME``."""
 
@@ -271,31 +301,26 @@ class StateStore:
         return state
 
     def _prune(self, state: State) -> bool:
-        """Drop reservations whose lock file exists but nobody holds it.
+        """Drop entries whose owning process is gone.
 
-        A missing lock file means the reservation has not started holding yet
-        (``add_reservation`` is always followed by ``hold``), so it is kept.
+        A held ``run/<id>.lock`` is the kernel's proof that the process is still
+        running, so a reservable lock means the reservation is orphaned. A
+        reservation without a lock file only counts as orphaned when its PID is
+        dead too, because a process may register before it starts holding.
+        Waiters follow the same rule; a waiter that died before it could take
+        its lock is caught by the PID fallback.
         """
         removed = False
         for rid in list(state["reservations"]):
-            lock_path = self.run_dir / f"{rid}.lock"
-            if not lock_path.exists():
-                continue
-            try:
-                fd = os.open(lock_path, os.O_RDWR)
-            except FileNotFoundError:
-                continue
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(fd)
-                continue
-            try:
+            entry = state["reservations"][rid]
+            if _orphaned(self.run_dir / f"{rid}.lock", entry.get("pid")):
                 del state["reservations"][rid]
                 removed = True
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
+        for wid in list(state["waiters"]):
+            entry = state["waiters"][wid]
+            if _orphaned(self.run_dir / f"{wid}.lock", entry.get("pid")):
+                del state["waiters"][wid]
+                removed = True
         return removed
 
     def _write(self, state: State) -> None:

@@ -7,7 +7,9 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -62,8 +64,8 @@ def _state_lock_code(home: Path) -> str:
     )
 
 
-def _add_waiter_worker(args: tuple[str, int]) -> int:
-    home, index = args
+def _add_waiter_worker(args: tuple[str, int, Any]) -> int:
+    home, index, release = args
     store = StateStore(Path(home))
     waiter = store.add_waiter(
         pid=os.getpid(),
@@ -72,6 +74,8 @@ def _add_waiter_worker(args: tuple[str, int]) -> int:
         priority=0,
         command=["job", str(index)],
     )
+    with store.hold(waiter["id"]):
+        release.wait(timeout=60)
     return waiter["seq"]
 
 
@@ -130,10 +134,22 @@ def test_twenty_parallel_waiters_keep_distinct_sequences(tmp_path: Path) -> None
     store = StateStore(home)
     ctx = multiprocessing.get_context("spawn")
 
-    with ctx.Pool(processes=4) as pool:
-        seqs = pool.map(_add_waiter_worker, [(str(home), index) for index in range(20)])
+    release = ctx.Event()
+    procs = [
+        ctx.Process(target=_add_waiter_worker, args=((str(home), index, release),))
+        for index in range(20)
+    ]
+    for proc in procs:
+        proc.start()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and len(store.read()["waiters"]) < 20:
+        time.sleep(0.05)
 
     state = store.read()
+    seqs = [waiter["seq"] for waiter in state["waiters"].values()]
+    release.set()
+    for proc in procs:
+        proc.join(timeout=60)
 
     assert len(state["waiters"]) == 20
     assert sorted(seqs) == list(range(1, 21))
@@ -308,3 +324,51 @@ def test_unknown_document_keys_survive_a_write(tmp_path: Path) -> None:
     saved = json.loads((home / "state.json").read_text(encoding="utf-8"))
 
     assert saved["future"] == {"mode": "from-a-newer-version"}
+
+
+def test_prune_drops_a_waiter_whose_process_is_gone(tmp_path: Path) -> None:
+    """Waiters hold no lock, so a dead PID is the only signal that they are gone."""
+    store = StateStore(tmp_path / "home")
+    store.mutate(
+        lambda state: state["waiters"].update(
+            {
+                "ghost": {
+                    "id": "ghost",
+                    "pid": 999_999,
+                    "vram_mb": 1,
+                    "exclusive": False,
+                    "priority": 0,
+                    "seq": 99,
+                    "command": ["gone"],
+                    "since": "2026-12-06T00:00:00Z",
+                }
+            }
+        )
+    )
+
+    assert "ghost" not in store.read()["waiters"]
+
+
+def test_prune_drops_a_lockless_reservation_once_its_process_is_dead(
+    tmp_path: Path,
+) -> None:
+    """A process killed between registering and holding would otherwise leak VRAM."""
+    store = StateStore(tmp_path / "home")
+    store.mutate(
+        lambda state: state["reservations"].update(
+            {
+                "halfway": {
+                    "id": "halfway",
+                    "pid": 999_999,
+                    "vram_mb": 9216,
+                    "exclusive": False,
+                    "priority": 0,
+                    "seq": 1,
+                    "command": ["died"],
+                    "started_at": "2026-12-06T00:00:00Z",
+                }
+            }
+        )
+    )
+
+    assert store.read()["reservations"] == {}
