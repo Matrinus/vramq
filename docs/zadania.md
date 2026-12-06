@@ -372,11 +372,68 @@ dopisz minimalny helper i powiedz o tym w raporcie, ale nie zmieniaj semantyki p
 **Akceptacja:** 10 wierszy + test wyścigu zielone trzy razy pod rząd; `make check`;
 brak osieroconych rezerwacji po każdym teście; test wyścigu mierzy `max_concurrent`, nie „chyba działa".
 
-## Z6 — cli.py — run/status/queue/cancel/doctor
+## Z6 — cli.py — `status`, `queue`, `cancel`, `doctor`, `--dry-run`, rozmiary z sufiksem
 
-**Zakres:** argparse, --json, --watch, --dry-run, NO_COLOR, kody 0/2/3/4/5/6, doctor (NVML, uprawnienia, MIG, stan katalogu).
+**Najpierw prawda w README.** README obiecuje rzeczy, których kod nie robi. W Z6 napraw dokument,
+nie kod, tam gdzie to kod ma rację:
 
-**Akceptacja:** Wszystkie komendy z README działają; status --json zgodny ze schematem; --dry-run nie zmienia stanu.
+1. `vramq run --vram 13G` — README używa sufiksów, a CLI przyjmuje tylko liczbę MB. Dodaj
+   `parse_size`: `13G` → 13312 MB, `512M` → 512 MB, `1536K` → 1 MB (zaokrąglenie w dół), gołe `9000`
+   → 9000 MB, śmieci → exit 2. Suffix tylko `K`/`M`/`G`, wielkość liter dowolna.
+2. Sekcja „How admission works" w README ma wzór, którego nie ma w kodzie (`reserve_pct`,
+   `budget - external - reserved`). Zamień na rzeczywisty: `available = free - pending`, gdzie
+   `pending = max(0, committed - our_used)`, `our_used = (total - free) - external`. Zdanie
+   „nothing is ever killed" zostaje, ale zdanie o `kill -9` trzeba poprawić: rezerwacja **zostaje**
+   tak długo, jak dziecko trzyma lock (dziedziczony deskryptor), i znika dopiero po jego śmierci.
+3. `vramq doctor` w README obiecuje MIG i uprawnienia — jeśli nie umiesz ich sprawdzić, usuń obietnicę
+   z README zamiast pisać atrapę.
+
+**Komendy:**
+
+| komenda | co robi |
+|---|---|
+| `vramq status [--json]` | provider, total/free/external, rezerwacje, waiterzy, `available_mb`; `read()` prune'uje przed wyświetleniem |
+| `vramq queue [--json]` | waiterzy w kolejności `admission.queue_order` z pozycją i czasem oczekiwania |
+| `vramq cancel <id\|pid> [--force]` | usuwa waitera albo kończy rezerwację: SIGTERM, po `--grace` SIGKILL, potem wpis znika |
+| `vramq doctor [--json]` | stan katalogu, wersja pliku, uprawnienia, pliki `state.json.corrupt-*`, dostępność providerów |
+| `vramq run --dry-run` | decyzja bez zapisu stanu i bez uruchamiania dziecka |
+
+- `--json` dla `status`/`queue`/`doctor`: jeden dokument, `json.dumps(..., sort_keys=True)`,
+  zero kolorów i zero ANSI w całym CLI (więc `NO_COLOR` nie ma czego wyłączać — napisz to w README).
+- `cancel` odmawia, gdy `pid <= 1`, gdy PID nie występuje w stanie, i gdy proces nie należy do
+  użytkownika (`os.kill` → `PermissionError`). Kody: `0` anulowano, `5` nie ma takiego wpisu,
+  `2` złe użycie.
+- `doctor` kody: `0` wszystko OK, `1` są problemy (niezapisywalny katalog, nieznana wersja stanu,
+  brak providera). Pliki `corrupt-*` to **ostrzeżenie**, nie błąd (exit 0), ale muszą być wypisane.
+- `status --json` schemat: `provider`, `gpu{total_mb,free_mb,external_mb,external_known}`,
+  `available_mb`, `reservations[]`, `waiters[]`, `counts{reservations,waiters}`.
+  Element rezerwacji: `id, pid, vram_mb, exclusive, priority, seq, age_s, command` (`command` jako lista).
+
+**Testy — `tests/test_cli_commands.py`:**
+
+| # | przypadek | oczekiwanie |
+|---|---|---|
+| 1 | `parse_size`: `13G`, `512M`, `1536K`, `9000`, `1.5G` | 13312, 512, 1, 9000, exit 2 |
+| 2 | `status` na pustym stanie | tekst z „no reservations”, exit 0 |
+| 3 | `status --json` z 1 rezerwacją i 1 waiterem | klucze schematu, `counts` poprawne, `age_s >= 0` |
+| 4 | `queue` z 3 waiterami o priorytetach 1,5,5 | kolejność jak `queue_order`, pozycje 1..3 |
+| 5 | `cancel <id waitera>` | exit 0, waiter znika |
+| 6 | `cancel <id rezerwacji>` na żywym procesie | proces dostaje SIGTERM i kończy, wpis znika |
+| 7 | `cancel` na PID, którego nie ma w stanie | exit 5, komunikat |
+| 8 | `cancel 0` | exit 2 |
+| 9 | `doctor` z fałszywym GPU w env | exit 0, wypisany provider |
+| 10 | `doctor` bez żadnego providera | exit 1, wypisane trzy próby |
+| 11 | `doctor` z plikiem `state.json.corrupt-*` | exit 0, ostrzeżenie o pliku |
+| 12 | `run --dry-run --vram 9000` (mieści się) | exit 0, stan pusty, wypisany werdykt |
+| 13 | `run --dry-run --vram 99999` | exit 6, stan pusty |
+| 14 | README: każdy blok `vramq ...` z sekcji „What it does" | wykonywalny z `--dry-run` lub `--help` (test skanuje README i sprawdza, że komenda istnieje) |
+
+**Czego NIE robić w Z6:** nie zmieniaj `admission.py`, `state.py`, `runner.py` poza dodaniem
+`--dry-run` w runnerze; żadnych nowych zależności; żadnych kolorów.
+
+**Akceptacja:** 14 wierszy zielonych; `make check`; README nie zawiera już nieprawdziwego wzoru ani
+`13G` bez implementacji; `vramq doctor` na tej maszynie (macOS, bez GPU) kończy się sensownym
+komunikatem, nie tracebackiem.
 
 ## Z7 — README + design + demo
 
