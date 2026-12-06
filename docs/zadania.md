@@ -214,11 +214,97 @@ Atrapy NVML wstrzykiwane przez parametr konstruktora (`module=`), nie przez `sys
 **Akceptacja:** 14 wierszy zielonych; `make check`; `python -c "import vramq.gpu"` nie ładuje
 `pynvml`; na Macu bez GPU `vramq` nie może się wywalić na imporcie.
 
-## Z4 — admission.py
+## Z4 — admission.py — czysta decyzja
 
-**Zakres:** Czysta funkcja decide(state, snapshot, request) -> Decision(admit|wait, reason, holder). Priorytety, exclusive, request=0, reserve_pct.
+Moduł **bez I/O**: żadnego `open`, `subprocess`, `time`, `os.environ`. Wejście i wyjście to zwykłe
+dane, dzięki czemu każdy błąd jest odtwarzalny w teście bez karty.
 
-**Akceptacja:** 12 przypadków tabelarycznych; 100% coverage; zero importów I/O w module.
+**Typy:**
+
+```python
+@dataclass(frozen=True)
+class Request:
+    vram_mb: int
+    exclusive: bool = False
+    priority: int = 0
+
+@dataclass(frozen=True)
+class Decision:
+    verdict: Literal["run", "wait", "reject"]
+    reason: str            # jedno zdanie po angielsku, bez nazw zmiennych
+    available_mb: int | None
+    ahead: int             # ile wpisów w kolejce musi wejść przed nami
+    budget_mb: int | None  # available_mb - margin
+
+class AdmissionError(RuntimeError): ...
+
+def evaluate(request, state, gpu, *, margin_mb: int = 512) -> Decision
+def queue_order(state) -> list[str]            # id waiterów
+def next_to_admit(state, gpu, *, margin_mb: int = 512) -> str | None
+```
+
+**Bilans VRAM (najważniejsza część):** `free_mb` z GPU **już** zawiera pamięć zajętą przez nasze
+procesy, więc nie wolno drugi raz odejmować rezerwacji, których procesy faktycznie zaalokowały.
+
+```
+our_used_mb  = max(0, (total_mb - free_mb) - external_mb)      # gdy external_known
+committed_mb = suma vram_mb żywych rezerwacji
+pending_mb   = max(0, committed_mb - our_used_mb)              # obietnice bez pokrycia
+available_mb = free_mb - pending_mb
+budget_mb    = available_mb - margin_mb
+```
+
+- `external_known = False` → nie wiemy, ile jest nasze → `pending_mb = committed_mb` (ostrożnie).
+- `gpu.free_mb`/`total_mb` to `None` (provider `none`) → `verdict="wait"`, `reason="VRAM is unknown"`,
+  `available_mb=None`, `budget_mb=None`. **Nigdy nie wpuszczamy pracy w ciemno.**
+
+**Werdykt:**
+
+| warunek | verdict | reason (przykład) |
+|---|---|---|
+| `request.vram_mb > total_mb - margin_mb` | `reject` | `needs 20000 MB but the GPU has 16311 MB` |
+| `request.vram_mb <= budget_mb` i brak konfliktu exclusive | `run` | `fits with 1200 MB to spare` |
+| live exclusive w stanie | `wait` | `an exclusive job holds the GPU` |
+| `request.exclusive` i jakakolwiek inna rezerwacja | `wait` | `exclusive job needs an empty GPU` |
+| brakuje miejsca | `wait` | `needs 9216 MB, 4096 MB available` |
+
+- `margin_mb < 0` lub `request.vram_mb <= 0` → `AdmissionError`.
+- `evaluate` nie modyfikuje `state` (test porównuje głęboką kopię przed/po).
+
+**Kolejność (bez zagłodzenia):** `queue_order` sortuje waiterów po `(-priority, seq)`.
+`next_to_admit` patrzy **tylko na głowę** kolejki: jeśli głowa nie mieści się w budżecie, zwraca
+`None`, nawet gdy kolejny wpis by się zmieścił. Bez tego niska priorytetowo praca nigdy by nie
+weszła na zajętej karcie.
+
+**Testy — `tests/test_admission.py`:**
+
+| # | przypadek | oczekiwanie |
+|---|---|---|
+| 1 | pusta karta 16311 MB, prosi 8000 | `run`, `budget_mb == 16311 - 512` |
+| 2 | nasza rezerwacja już zaalokowana (total 16000, free 4000, committed 12000) | `available_mb == 4000` — bez podwójnego odejmowania |
+| 3 | rezerwacja zarejestrowana, jeszcze nie zaalokowana (free 16000, committed 12000) | `available_mb == 4000` |
+| 4 | `external_known=False`, committed 12000, free 4000 | `available_mb == 0` (ostrożnie) |
+| 5 | prosi 20000 przy total 16311 | `reject`, reason podaje obie liczby |
+| 6 | prosi 16000 przy total 16311 z marginem 512 | `reject` (16000 > 16311-512) |
+| 7 | live exclusive, inni czekają | `wait`, reason o exclusive |
+| 8 | prośba exclusive przy jednej żywej rezerwacji | `wait` |
+| 9 | prośba exclusive na pustej karcie | `run` |
+| 10 | `margin_mb=0`, prosi dokładnie `free` | `run` |
+| 11 | `margin_mb=-1` | `AdmissionError` |
+| 12 | `vram_mb=0` | `AdmissionError` |
+| 13 | `gpu` z `free_mb=None` | `wait`, `reason="VRAM is unknown"` |
+| 14 | `queue_order`: priorytety 5,1,5 i seq 1,2,0 | `[5/seq0, 5/seq1, 1/seq2]` |
+| 15 | głowa kolejki nie mieści się, drugi wpis by się zmieścił | `next_to_admit` → `None` |
+| 16 | stan pusty | `next_to_admit` → `None` |
+| 17 | `evaluate` na żywym stanie | `state` bez zmian (głębokie porównanie) |
+
+Coverage modułu: 100% linii (`pytest --cov=vramq.admission --cov-fail-under=100` w bramce).
+
+**Czego NIE robić w Z4:** żadnego I/O, żadnego `time`, żadnego `state.py` ani `gpu.py` w importach
+(tylko `typing`/`dataclasses`), żadnego CLI, żadnych decyzji „ile czekać" (to Z5).
+
+**Akceptacja:** 17 wierszy zielonych; 100% coverage `vramq.admission`; `make check`;
+`grep -E "^(import|from)" src/vramq/admission.py` pokazuje wyłącznie stdlib bez I/O.
 
 ## Z5 — runner.py + race test
 
