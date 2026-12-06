@@ -24,23 +24,40 @@ vramq run --vram 9G  -- python train.py       # waits until 9 GB is really free
 vramq run --exclusive -- nvidia-smi           # whole card, nothing else admitted
 vramq status                                  # who holds what, who is waiting
 vramq queue                                   # pending jobs, priorities, timeouts
-vramq doctor                                  # driver, permissions, stale locks, MIG
+vramq doctor                                  # state directory, state version, providers
 ```
+
+Output is plain text: `vramq` writes no colors and no ANSI codes, so `NO_COLOR`
+has nothing to disable. `status`, `queue` and `doctor` also accept `--json`.
+
+Sizes accept `K`/`M`/`G` suffixes (`13G`, `512M`, `1536K`), case-insensitive,
+rounded down to whole MB; a bare number means MB.
 
 ## How admission works
 
+`free_mb` already excludes what our own live jobs have allocated, so the same
+memory is never subtracted twice:
+
 ```
-budget    = total_vram * (1 - reserve_pct)      # reserve_pct defaults to 5
-external  = VRAM used by processes vramq did not start
-reserved  = sum of live reservations
+our_used  = (total - free) - external      # VRAM held by our own live jobs
+committed = sum of live reservations
+pending   = max(0, committed - our_used)   # promises not backed by an allocation yet
+available = free - pending
+budget    = available - margin             # margin defaults to 512 MB
 admit  <=> no exclusive holder
-           and budget - external - reserved >= requested
+           and no equal-or-higher priority job queued ahead
+           and requested <= budget
 ```
 
-Waiting jobs are ordered by priority, then arrival. Nothing is ever killed:
-`vramq` only decides **when** a job may start. If a job dies, its reservation is
-released in a `finally` block; if the whole process is `kill -9`-ed, the next
-`status` prunes the orphan (dead PID + free lock file).
+When per-process usage cannot be read, `pending = committed` (cautious).
+Waiting jobs are ordered by priority, then arrival; only the head of the queue
+is considered, so a small job cannot jump a large one and starve it.
+
+Nothing is ever killed by `vramq`: it only decides **when** a job may start. If
+a job dies, its reservation is released in a `finally` block. If `vramq` itself
+is `kill -9`-ed, the supervised child inherits the reservation lock, so the
+reservation stays as long as the child is holding VRAM; the next `status`
+prunes it once that lock is free.
 
 State lives in `~/.cache/vramq` (override with `VRAMQ_HOME`) as a single JSON file
 written atomically under an `flock`. No daemon, no open port, no root.
@@ -50,7 +67,9 @@ written atomically under an `flock`. No daemon, no open port, no root.
 - It does not free VRAM or preempt running jobs. Freeing memory is the job of the
   process that allocated it.
 - No multi-node scheduling, no containers orchestration, no MIG partitioning (v0.1).
-- Linux + NVIDIA for real admission; macOS works with `--provider fake` for testing.
+- `doctor` does not inspect driver permissions or MIG; it checks the state
+  directory, the state version and which GPU providers answer.
+- Linux + NVIDIA for real admission; macOS works with `VRAMQ_FAKE_GPU` for testing.
 
 ## Roadmap
 

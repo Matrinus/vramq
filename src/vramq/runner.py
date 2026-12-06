@@ -166,8 +166,14 @@ def _run(
     margin_mb: int,
     provider: Provider,
     store: StateStore,
+    dry_run: bool = False,
 ) -> int:
     request = Request(vram_mb=vram_mb, exclusive=exclusive, priority=priority)
+    if dry_run:
+        snapshot = provider.read()
+        decision = evaluate(request, store.read(), snapshot, margin_mb=margin_mb)
+        print(f"{decision.verdict}: {decision.reason}")
+        return EXIT_NEVER_FITS if decision.verdict == "reject" else 0
     deadline = time.monotonic() + timeout if timeout > 0 else None
     waiter_id: str | None = None
     waiter_seq: int | None = None
@@ -237,6 +243,7 @@ def run(
     poll_interval: float = 2.0,
     grace: float = 10.0,
     margin_mb: int = 512,
+    dry_run: bool = False,
     provider: Provider | None = None,
     store: StateStore | None = None,
 ) -> int:
@@ -257,6 +264,7 @@ def run(
             margin_mb=margin_mb,
             provider=provider,
             store=store,
+            dry_run=dry_run,
         )
     except ProviderUnavailable as exc:
         print(f"VRAM is unmeasurable: {exc}", file=sys.stderr)
