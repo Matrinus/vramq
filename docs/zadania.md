@@ -48,9 +48,88 @@ systemy × dwie wersje Pythona.
 
 ## Z2 — state.py — stan i blokady
 
-**Zakres:** flock na state.lock, atomowy zapis (tmp + os.replace), prune osieroconych rezerwacji (martwy PID + wolny run/<id>.lock), backup przy uszkodzonym JSON, migracja version.
+**Pliki w `VRAMQ_HOME` (domyślnie `~/.cache/vramq`):**
 
-**Akceptacja:** 20 równoległych mutacji nie gubi wpisów; uszkodzony JSON → backup + odbudowa; kill -9 → prune przy status.
+| plik | rola |
+|---|---|
+| `state.json` | jeden dokument JSON, zapis atomowy, `sort_keys=True` |
+| `state.lock` | `flock` LOCK_EX na czas read-modify-write |
+| `run/<id>.lock` | plik trzymany przez żywy proces (`flock` LOCK_EX trzymany przez cały czas życia) |
+| `state.json.corrupt-<YYYYmmddTHHMMSS>` | kopia uszkodzonego pliku, nigdy nie kasowana |
+
+**Format `state.json` (wersja 1):**
+
+```json
+{
+  "version": 1,
+  "next_seq": 3,
+  "updated_at": "2026-12-06T15:22:33Z",
+  "reservations": {
+    "<id>": {"id": "...", "pid": 12345, "vram_mb": 9216, "exclusive": false,
+             "priority": 0, "seq": 1, "command": ["python", "train.py"],
+             "started_at": "2026-12-06T15:22:33Z"}
+  },
+  "waiters": {
+    "<id>": {"id": "...", "pid": 12345, "vram_mb": 9216, "exclusive": false,
+             "priority": 0, "seq": 2, "command": ["ollama", "serve"],
+             "since": "2026-12-06T15:22:40Z"}
+  }
+}
+```
+
+- `id` = `YYYYmmddTHHMMSS-<6 hex>`, unikalne w obrębie dokumentu.
+- `seq` rośnie monotonicznie (`next_seq`), kolejność oczekiwania = `seq`, nigdy `started_at`.
+- Brak pól spoza schematu: nieznane klucze w dokumencie są zachowywane przy zapisie (nie gubimy
+  danych przyszłych wersji), ale walidacja wymaga obecności `version`.
+
+**API (`src/vramq/state.py`):**
+
+```python
+class StateStore:
+    def __init__(self, home: Path | None = None) -> None          # VRAMQ_HOME, mkdir 0700
+    def read(self) -> State                                        # flock, walidacja, prune
+    def mutate(self, fn: Callable[[State], None]) -> State         # flock, read+fn+prune+zapis
+    def add_reservation(self, *, pid: int, vram_mb: int, exclusive: bool,
+                        priority: int, command: list[str]) -> Reservation
+    def remove_reservation(self, rid: str) -> None
+    def add_waiter(...) -> Waiter
+    def remove_waiter(self, wid: str) -> None
+    def hold(self, rid: str) -> ContextManager[None]              # trzyma run/<id>.lock
+```
+
+- `flock` z timeoutem `VRAMQ_LOCK_TIMEOUT` (domyślnie 5 s, `float`) → `StateLockTimeout`.
+- Zapis: `state.json.tmp` w tym samym katalogu → `fsync` → `os.replace` → `fsync` katalogu.
+  Po wyjątku w `fn` **nic** nie jest zapisywane i nie zostaje plik `.tmp`.
+- Uszkodzony JSON → kopia do `state.json.corrupt-<ts>`, jeden wpis do logu (moduł `logging`,
+  bez `print`), stan odbudowany pusty, żadnego wyjątku.
+- `version` > 1 → `StateVersionError`, plik **nietknięty**.
+- Prune przy każdym `read`/`mutate`: wpis znika, jeśli jego `run/<id>.lock` da się zablokować
+  (nikt go nie trzyma) — to sygnał z jądra, PID służy tylko do wyświetlania.
+- Pliki: `state.json` 0600, katalog 0700.
+
+**Testy — `tests/test_state.py` (wszystkie na `tmp_path`):**
+
+| # | przypadek | oczekiwanie |
+|---|---|---|
+| 1 | pusty katalog | `version == 1`, puste `reservations`/`waiters`, katalog 0700 |
+| 2 | `add_reservation` ×2 | `seq` 1 i 2, `next_seq == 3`, brak `.tmp` |
+| 3 | 20 równoległych `add_waiter` (multiprocessing, `spawn`) | 20 wpisów, 20 różnych `seq`, brak wyjątków |
+| 4 | uszkodzony JSON | powstaje `state.json.corrupt-*`, stan pusty, brak wyjątku, wpis w logu |
+| 5 | rezerwacja z nieżyjącym PID-em i wolnym lockiem | prune usuwa |
+| 6 | rezerwacja z lockiem trzymanym przez inny proces | prune **nie** usuwa |
+| 7 | `hold()` w innym procesie, potem `kill -9` | następny `read` prune'uje |
+| 8 | `fn` rzuca wyjątek w `mutate` | stan bez zmian, brak `.tmp` |
+| 9 | `version: 2` | `StateVersionError`, bajty pliku bez zmian |
+| 10 | lock trzymany dłużej niż `VRAMQ_LOCK_TIMEOUT=0.1` | `StateLockTimeout` |
+| 11 | dwa `mutate` pod rząd | plik bajtowo identyczny (sort_keys) |
+| 12 | nieznany klucz w dokumencie | zachowany po zapisie |
+
+**Czego NIE robić w Z2:** żadnej logiki admisji (Z4), żadnego NVML (Z3), żadnych komend CLI
+poza tym co już jest, żadnych wątków w kodzie produkcyjnym, żadnych nowych zależności
+(`fcntl`, `multiprocessing` w testach — stdlib).
+
+**Akceptacja:** 12 wierszy zielonych; `make check`; brak osieroconych plików `.tmp` w `tmp_path`
+po testach; `kill -9` na trzymającym `hold()` procesie prowadzi do prune'a przy następnym `read`.
 
 ## Z3 — gpu.py — trzy providery
 
