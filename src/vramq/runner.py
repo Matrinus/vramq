@@ -107,10 +107,18 @@ def _signal_group(pid: int, signum: int) -> None:
         pass
 
 
-def _supervise(command: list[str], grace: float) -> int:
-    """Run ``command`` in its own session and mirror its exit code."""
+def _supervise(command: list[str], grace: float, keep_fd: int | None = None) -> int:
+    """Run ``command`` in its own session and mirror its exit code.
+
+    ``keep_fd`` (the reservation lock) is inherited so the reservation outlives
+    a SIGKILLed runner: the child is the one using the VRAM.
+    """
     try:
-        proc = subprocess.Popen(command, start_new_session=True)
+        proc = subprocess.Popen(
+            command,
+            start_new_session=True,
+            pass_fds=(keep_fd,) if keep_fd is not None else (),
+        )
     except FileNotFoundError:
         print(f"cannot run {command[0]!r}: command not found", file=sys.stderr)
         return EXIT_SPAWN
@@ -187,9 +195,9 @@ def _run(
                 waiter_lock.close()
                 waiter_id = None
                 waiter_seq = None
-                with store.hold(rid):
+                with store.hold(rid) as lock_fd:
                     try:
-                        return _supervise(command, grace)
+                        return _supervise(command, grace, lock_fd)
                     finally:
                         # Still holding the lock: the entry must not look orphaned.
                         store.remove_reservation(rid)

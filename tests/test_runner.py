@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from vramq.state import StateStore
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 BUSY = ROOT / "tests" / "fixtures" / "busy.py"
@@ -54,6 +56,11 @@ def _wait_for(home: Path, predicate: Any, timeout: float = 10.0) -> dict[str, An
             return state
         time.sleep(0.05)
     raise AssertionError(f"state condition not reached within {timeout}s: {state}")
+
+
+def _children(pid: int) -> list[int]:
+    result = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+    return [int(row) for row in result.stdout.split()]
 
 
 def _run(
@@ -340,3 +347,50 @@ def test_10_live_reservation_records_the_vramq_pid(tmp_path: Path) -> None:
         assert entries[0]["vram_mb"] == 7000
     finally:
         assert proc.wait(timeout=30) == 0
+
+
+def test_11_sigkilled_runner_keeps_the_reservation_while_the_child_lives(
+    tmp_path: Path,
+) -> None:
+    """SIGKILL leaves nothing to clean up, so the child inherits the lock:
+    pruning must keep the entry exactly as long as the VRAM is in use."""
+    home = tmp_path / "home"
+    env = _env(home)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "vramq.cli",
+            "run",
+            "--vram",
+            "9000",
+            "--",
+            sys.executable,
+            str(BUSY),
+            "30",
+            "0",
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        _wait_for(home, lambda state: len(state["reservations"]) == 1)
+        children = _children(proc.pid)
+        assert children, "the child process must exist"
+        proc.kill()
+        proc.wait(timeout=20)
+        # ``read`` prunes lazily, so this is the real "next vramq command" view.
+        assert len(StateStore(home).read()["reservations"]) == 1
+
+        for pid in children:
+            os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and StateStore(home).read()["reservations"]:
+            time.sleep(0.1)
+        assert StateStore(home).read()["reservations"] == {}
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        for pid in _children(proc.pid):
+            os.kill(pid, signal.SIGKILL)

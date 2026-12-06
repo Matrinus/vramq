@@ -41,3 +41,11 @@ a reservation without logging it.
 - External (non-vramq) processes are treated as a floor: they can start at any
   moment, so `--exclusive` waits for zero external usage before admitting.
 - MIG instances are detected but not partitioned in v0.1.
+
+
+## Reservation locks are inherited by the child
+
+`vramq run` passes the reservation's lock descriptor to the child process, so the entry stays
+accountable while the VRAM is actually in use — even when the runner itself is killed with
+`SIGKILL` (the OOM killer does exactly that). Pruning is lazy, so the next `vramq` command
+re-checks the lock, not the PID.

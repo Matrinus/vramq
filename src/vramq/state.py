@@ -261,10 +261,15 @@ class StateStore:
         self.mutate(fn)
 
     @contextlib.contextmanager
-    def hold(self, rid: str) -> Iterator[None]:
-        """Hold ``run/<id>.lock`` for the whole lifetime of the block."""
-        with _exclusive(self.run_dir / f"{rid}.lock", timeout=self.lock_timeout):
-            yield
+    def hold(self, rid: str) -> Iterator[int]:
+        """Hold ``run/<id>.lock`` and yield its descriptor.
+
+        The descriptor is inheritable: a supervised child that keeps it stays
+        accountable even if this process is killed, because the entry is pruned
+        only once nobody holds the lock.
+        """
+        with _exclusive(self.run_dir / f"{rid}.lock", timeout=self.lock_timeout) as fd:
+            yield fd
 
     def _new_id(self, state: State) -> str:
         while True:
