@@ -7,9 +7,44 @@ Bramka po każdym zadaniu: `make check` (ruff + pyright + pytest).
 
 ## Z1 — Szkielet projektu
 
-**Zakres:** pyproject (extra [gpu] z nvidia-ml-py), src/vramq/__init__.py, cli.py z --version, Makefile, CI (Ubuntu+macOS, bez GPU), ruff/pyright. Dev extras: pytest, pytest-cov, ruff, pyright. Console script: vramq.
+**Zakres:**
 
-**Akceptacja:** `pip install -e .` + `vramq --version`; `make check` zielone; CI macOS nie importuje NVML.
+- `pyproject.toml` (hatchling): `name = "vramq"`, `version = "0.1.0"`, `requires-python = ">=3.11"`,
+  `dependencies = []`, extra `gpu = ["nvidia-ml-py>=12"]`, extra `dev = ["pytest", "pytest-cov",
+  "ruff", "pyright"]`, console script `vramq = "vramq.cli:main"`.
+- `src/vramq/__init__.py` z `__version__ = "0.1.0"` i **bez importu NVML** (import pakietu nie może
+  ciągnąć `pynvml`).
+- `src/vramq/cli.py`: argparse z jedną flagą `--version` i niczym więcej.
+  `vramq --version` → `vramq 0.1.0`, exit 0. Brak argumentów → usage na stdout, exit 2.
+  Nieznana flaga → usage na stderr, exit 2.
+- `Makefile` bez zmian (już jest, `PY ?= python3`).
+- `.github/workflows/ci.yml`: matryca `ubuntu-latest` + `macos-latest` × Python 3.11 i 3.13,
+  `pip install -e ".[dev]"`, potem `make check PY=python`. Bez GPU i bez `nvidia-ml-py`.
+- `conftest.py` w `tests/` ustawia `sys.path` na `src` tylko jeśli pakiet nie jest zainstalowany —
+  nie duplikuj instalacji.
+
+**Testy — `tests/test_cli.py`, `tests/test_package.py`:**
+
+| # | przypadek | oczekiwanie |
+|---|---|---|
+| 1 | `vramq --version` | exit 0, stdout `vramq 0.1.0\n` |
+| 2 | `vramq` bez argumentów | exit 2, usage |
+| 3 | `vramq --nope` | exit 2, usage na stderr |
+| 4 | `import vramq` | `pynvml` **nie** w `sys.modules` |
+| 5 | `pyproject.version == vramq.__version__` | wersje równe (test czyta `pyproject.toml`) |
+
+**Konfiguracja narzędzi:** `[tool.ruff]` line-length 100, `target-version = "py311"`;
+`[tool.ruff.lint]` select `["E", "F", "I", "UP", "B"]`; `[tool.pyright]` `typeCheckingMode =
+"basic"`, `include = ["src", "tests"]`, `pythonVersion = "3.11"`; `[tool.pytest.ini_options]`
+`testpaths = ["tests"]`.
+
+**Czego NIE robić w Z1:** żadnego `state.py`, `gpu.py`, `admission.py`, `runner.py`, żadnych komend
+poza `--version`, żadnych zależności runtime, żadnego `requirements.txt`, żadnego tagowania ani
+publikacji, żadnych zmian w `docs/design.md` i README poza linią `Status`.
+
+**Akceptacja:** świeży venv → `pip install -e ".[dev]"` → `vramq --version`; `make check` zielone;
+`vramq` bez argumentów daje exit 2; `python -c "import vramq"` nie importuje `pynvml`; CI to dwa
+systemy × dwie wersje Pythona.
 
 ## Z2 — state.py — stan i blokady
 
