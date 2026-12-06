@@ -306,11 +306,71 @@ Coverage modułu: 100% linii (`pytest --cov=vramq.admission --cov-fail-under=100
 **Akceptacja:** 17 wierszy zielonych; 100% coverage `vramq.admission`; `make check`;
 `grep -E "^(import|from)" src/vramq/admission.py` pokazuje wyłącznie stdlib bez I/O.
 
-## Z5 — runner.py + race test
+## Z5 — runner.py + test wyścigu
 
-**Zakres:** subprocess, przekazywanie SIGINT/SIGTERM do grupy, log do pliku, propagacja exit code, timeout kolejki (exit 4), finally zwalnia rezerwację.
+**Komenda:** `vramq run [OPCJE] -- CMD [ARGS...]`
 
-**Akceptacja:** test_race: 20 × `--vram 12G` na fake 16G → max_concurrent == 1; exit code dziecka 7 → 7; timeout 2 s → exit 4; brak leftover stanu.
+| opcja | domyślnie | uwagi |
+|---|---|---|
+| `--vram MB` | wymagane | `> 0`, inaczej exit 2 |
+| `--exclusive` | off | |
+| `--priority N` | 0 | większe = ważniejsze |
+| `--timeout S` | 0 | 0 = czekaj bez końca; przekroczenie → exit 4 |
+| `--poll-interval S` | 2.0 | minimum 0.1 |
+| `--grace S` | 10.0 | ile czekamy po sygnale, zanim SIGKILL |
+| `--margin MB` | 512 | przekazywane do `admission.evaluate` |
+
+**Kody wyjścia:** `2` błąd użycia, `3` VRAM niemierzalny (`provider none`), `4` timeout kolejki,
+`6` praca nigdy się nie zmieści (reject), `7` błąd stanu (`StateLockTimeout`, `StateVersionError`),
+`127` nie da się uruchomić komendy. Inaczej → kod dziecka, bez zmian.
+
+**Krytyczna kolejność (tu żyje test wyścigu):** decyzja admisji i zapis rezerwacji muszą być
+**jedną transakcją** pod lockiem stanu. Snapshot GPU robimy przed, ale `evaluate` + `add_reservation`
+wykonują się wewnątrz `store.mutate(...)`. Inaczej dwa procesy widzą wolne 9 GB, oba się zapisują
+i karta się przekracza. Zabronione: `evaluate(...)` poza lockiem, a potem osobne `add_reservation`.
+
+**Przebieg (`src/vramq/runner.py`):**
+
+1. `snapshot = provider.read()` → `free_mb is None` → exit 3 z komunikatem o providerze.
+2. Pętla: w `mutate`: `evaluate(...)` → `run` → dodaj rezerwację i zwróć jej `id`; `wait`/`reject`
+   → nic nie zapisuj.
+3. `reject` → exit 6 z reason z decyzji (praca nie zmieści się nawet na pustej karcie).
+4. `run` → `with store.hold(rid)`: uruchom dziecko (`start_new_session=True`, stdio odziedziczone),
+   czekaj; w `finally` usuń rezerwację (także gdy dziecko padło).
+5. `wait` → zarejestruj waitera (`pid=os.getpid()`), `with store.hold(wid)`:
+   `time.sleep(poll_interval)` i wracaj do kroku 2. Waiter usuwany w `finally`.
+6. Sygnały: `SIGINT`/`SIGTERM` → przekaż do grupy dziecka (`os.killpg(p.pid, sig)`), czekaj `--grace`,
+   potem `SIGKILL`; sam wyjdź kodem dziecka (jeśli dziecko zginęło od sygnału → `128 + signum`).
+7. `FileNotFoundError` przy starcie → exit 127, żadnej rezerwacji nie zostawiamy.
+
+**Testy — `tests/test_runner.py`** (fake GPU przez `VRAMQ_FAKE_GPU`, `--poll-interval 0.1`,
+dzieci to `tests/fixtures/busy.py` — `python busy.py <sekundy> <kod>`):
+
+| # | przypadek | oczekiwanie |
+|---|---|---|
+| 1 | praca się mieści, dziecko kończy kodem 7 | `vramq run` → 7, stan pusty po wyjściu |
+| 2 | brak miejsca, `--timeout 1` | exit 4, waiter usunięty, dziecko nie ruszyło |
+| 3 | `--vram` > total | exit 6, żadnego procesu dziecka |
+| 4 | dwa procesy po 6000 MB na fake 8000 MB | drugi startuje po wyjściu pierwszego, oba kończą 0 |
+| 5 | `SIGINT` do vramq w trakcie pracy | dziecko dostaje sygnał i kończy, stan pusty |
+| 6 | `--exclusive` przy zajętej karcie | czeka, startuje po zwolnieniu |
+| 7 | `VRAMQ_FAKE_GPU` nieustawione, brak GPU | exit 3, komunikat wymienia providery |
+| 8 | `--vram 0` | exit 2 (argparse), żadnego stanu |
+| 9 | komenda nie istnieje | exit 127, stan pusty |
+| 10 | w trakcie pracy `state.json` ma rezerwację z PID-em vramq | jeden wpis, `vram_mb` zgodne z `--vram` |
+
+**Test wyścigu — `tests/test_race.py`:** 20 procesów `vramq run --vram 9000 --poll-interval 0.1 --
+python busy.py 0.3` na fake 16000 MB (mieści się dokładnie jeden). Każde dziecko dopisuje
+`+<time.time()>` na start i `-<time.time()>` na koniec do wspólnego pliku. Asercje:
+`max_concurrent == 1`, wszystkie 20 skończyły z kodem 0, po wszystkim `reservations == {}` i
+`waiters == {}`, `next_seq == 21`. Timeout testu 120 s.
+
+**Czego NIE robić w Z5:** żadnych komend `status`/`queue`/`cancel` (Z6), żadnego `--json`,
+żadnego logowania do plików, żadnej zmiany `admission.py` i `state.py` (jeśli czegoś brakuje —
+dopisz minimalny helper i powiedz o tym w raporcie, ale nie zmieniaj semantyki prune/locków).
+
+**Akceptacja:** 10 wierszy + test wyścigu zielone trzy razy pod rząd; `make check`;
+brak osieroconych rezerwacji po każdym teście; test wyścigu mierzy `max_concurrent`, nie „chyba działa".
 
 ## Z6 — cli.py — run/status/queue/cancel/doctor
 
