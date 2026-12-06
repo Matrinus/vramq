@@ -224,3 +224,26 @@ def test_import_does_not_touch_hardware() -> None:
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "ok"
+
+
+def test_nvml_unaccountable_process_does_not_inflate_external_usage() -> None:
+    """NVML reports 2**64-1 for processes it cannot account for; summing it lies."""
+    own = os.getpid()
+    stub = _Nvml([_Process(111, 4096 * 1024 * 1024), _Process(own, 2048 * 1024 * 1024)])
+    stub.processes.append(_Process(333, 2**64 - 1))
+
+    snapshot = gpu.NvmlProvider(module=stub).read()
+
+    assert snapshot.external_mb == 4096
+    assert snapshot.external_known is False
+
+
+def test_nvml_driver_error_becomes_provider_unavailable() -> None:
+    """A driver/library mismatch must let `auto` fall through, not crash."""
+
+    class Broken(_Nvml):
+        def nvmlDeviceGetMemoryInfo(self, handle: object) -> Any:
+            raise RuntimeError("NVML_ERROR_DRIVER_NOT_LOADED")
+
+    with pytest.raises(gpu.ProviderUnavailable, match="NVML_ERROR_DRIVER_NOT_LOADED"):
+        gpu.NvmlProvider(module=Broken([])).read()

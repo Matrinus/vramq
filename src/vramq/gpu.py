@@ -91,6 +91,9 @@ def _as_text(value: object) -> str:
     return str(value)
 
 
+_MEMORY_UNAVAILABLE = 2**64 - 1
+
+
 class NvmlProvider:
     """Snapshot of device 0 through NVML, with optional injected module."""
 
@@ -111,6 +114,12 @@ class NvmlProvider:
             raise ProviderUnavailable(f"nvml: {exc}") from exc
         try:
             return self._snapshot(module)
+        except ProviderUnavailable:
+            raise
+        except Exception as exc:
+            # Driver/library mismatch and friends: the provider cannot read,
+            # which for `auto` means "try the next one", not "crash".
+            raise ProviderUnavailable(f"nvml: {exc}") from exc
         finally:
             shutdown = getattr(module, "nvmlShutdown", None)
             if shutdown is not None:
@@ -127,14 +136,18 @@ class NvmlProvider:
             return Gpu(name, total_mb, free_mb, 0, False)
         own_pid = self._pid if self._pid is not None else os.getpid()
         external_bytes = 0
+        known = True
         for process in query(handle):
             if getattr(process, "pid", None) == own_pid:
                 continue
             used = getattr(process, "usedGpuMemory", None)
-            if not isinstance(used, int):
-                return Gpu(name, total_mb, free_mb, 0, False)
+            # NVML reports NVML_VALUE_NOT_AVAILABLE (2**64-1) for processes it
+            # cannot account for; summing that would claim the card is full.
+            if not isinstance(used, int) or used < 0 or used >= _MEMORY_UNAVAILABLE:
+                known = False
+                continue
             external_bytes += used
-        return Gpu(name, total_mb, free_mb, external_bytes // (1024 * 1024), True)
+        return Gpu(name, total_mb, free_mb, external_bytes // (1024 * 1024), known)
 
 
 def _process_query(module: Any) -> Any:
