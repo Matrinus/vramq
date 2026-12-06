@@ -141,11 +141,14 @@ class Gpu:
     name: str
     total_mb: int
     free_mb: int
-    external_mb: int        # VRAM zajęty przez procesy, których nie znamy
-    external_known: bool    # False, gdy nie da się odczytać per-proces
+    external_mb: int  # VRAM zajęty przez procesy, których nie znamy
+    external_known: bool  # False, gdy nie da się odczytać per-proces
 
-class ProviderUnavailable(RuntimeError): ...   # z listą prób w treści
-class GpuConfigError(RuntimeError): ...        # złe VRAMQ_FAKE_GPU
+
+class ProviderUnavailable(RuntimeError): ...  # z listą prób w treści
+
+
+class GpuConfigError(RuntimeError): ...  # złe VRAMQ_FAKE_GPU
 ```
 
 **Providery (wszystkie mają `name: str` i `read() -> Gpu`):**
