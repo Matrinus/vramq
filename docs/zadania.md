@@ -435,11 +435,64 @@ nie kod, tam gdzie to kod ma rację:
 `13G` bez implementacji; `vramq doctor` na tej maszynie (macOS, bez GPU) kończy się sensownym
 komunikatem, nie tracebackiem.
 
-## Z7 — README + design + demo
+## Z7 — README, design i `demo.sh`
 
-**Zakres:** README: historia awarii, install, 3 komendy, tabela co robi/czego nie, ASCII admisji, integracje (Ollama, ComfyUI, systemd, CI), troubleshooting.
+Cel: dokument, w którym **każde zdanie jest prawdziwe dla tego commita**, plus demo, które da się
+uruchomić bez GPU i bez czekania.
 
-**Akceptacja:** Każda komenda z README działa; demo.sh na FakeProviderze przechodzi; README nie obiecuje zabijania procesów.
+**README — wymagane sekcje (w tej kolejności):**
+
+1. *What it does* — trzy komendy (`run`, `status`, `queue`), nic więcej niż CLI potrafi.
+2. *Install* — **prawda o dzisiejszym stanie**: nie ma jeszcze wydania na PyPI, więc
+   `python -m pip install "vramq @ git+https://github.com/Matrinus/vramq"` i
+   `... [gpu]` dające NVML. Zdanie „PyPI release tracked in Z8" jest OK; `pipx install vramq`
+   jest zabronione, dopóki pakietu tam nie ma.
+3. *How admission works* — ASCII (`budget`, `pending`, `available`) zgodne z `admission.py`
+   i z tym, co już jest w README po Z6. Żadnego `reserve_pct`.
+4. *What it does not do* — tabela: nie zabija cudzych procesów, nie liczy VRAM per proces,
+   nie obsługuje MIG, nie rezerwuje miejsca w VRAM (tylko kolejkuje), brak wielu GPU.
+5. *Integrations* — Ollama (`vramq run --vram 13G -- ollama serve`), ComfyUI (przez `--vram`
+   i `--exclusive`), systemd (`Type=simple`, `ExecStart=vramq run ...`), GitHub Actions
+   (krok `vramq status --json`).
+6. *Exit codes* — tabela 0/2/3/4/5/6/7/127, każdy z jednym zdaniem i zgodny z kodem.
+7. *Troubleshooting* — `no GPU provider available`, `VRAM is unknown`, sterownik vs biblioteka
+   NVML, `state.json.corrupt-*`, „job waits forever" (kto trzyma rezerwację).
+8. *Status* — `**Status: v0.1.0 (pre-release)**` + zdanie o tym, co jest zrobione (Z1–Z6).
+
+**`demo.sh` (w katalogu głównym, `bash demo.sh`):** używa `VRAMQ_FAKE_GPU` w tymczasowym
+`VRAMQ_HOME`, przechodzi 5 kroków i kończy `all 5 steps behaved as expected`, exit 0:
+
+1. `status` na pustym stanie,
+2. `run --vram 9G --dry-run` → `run`,
+3. `run --vram 99999 --dry-run` → exit 6,
+4. dwie prace równolegle (12G i 8G na 16G) → druga czeka, obie kończą 0,
+5. `status` po wszystkim → pusto.
+
+- Bez `sleep` dłuższych niż 1 s, bez `nvidia-smi`, bez sieci, deterministyczne (żadnych czasów
+  w outputcie poza `busy.py`).
+- `make demo` uruchamia `bash demo.sh`.
+
+**Testy — `tests/test_readme.py`:**
+
+| # | przypadek | oczekiwanie |
+|---|---|---|
+| 1 | każda komenda `vramq ...` z README | `--help` zna subkomendę (parsowanie tekstu README) |
+| 2 | `**Status: v0.1.0**` vs `vramq.__version__` | równe |
+| 3 | przykłady z sufiksem (`13G`, `9G`) | przechodzą `--dry-run` (exit 0/6, nie 2) |
+| 4 | tabela kodów w README | zbiór kodów == stałe w `cli.py`/`runner.py` |
+| 5 | README twierdzi, że nie zabija procesów | zdanie obecne i `cancel` dotyczy tylko własnych wpisów |
+| 6 | `demo.sh` uruchomiony dwa razy | exit 0, identyczny output, pusty stan po |
+| 7 | `demo.sh` w `VRAMQ_HOME` w tmp | nie dotyka `~/.cache/vramq` (sprawdź mtime/katalog) |
+| 8 | README nie zawiera `pipx install vramq` ani `reserve_pct` | brak |
+| 9 | `docs/design.md` ma sekcję o odrzuconych alternatywach | wspomina MIG i „nie zabijamy procesów" |
+| 10 | `make demo` | exit 0 |
+
+**Czego NIE robić w Z7:** żadnych zmian w `src/` poza tym, co wymusi nieprawdziwe zdanie w README
+(jeśli coś trzeba zmienić — napisz w raporcie, co i dlaczego); żadnego taga, żadnego Dockerfile
+(Z8); nie dodawaj zrzutów ekranu ani obrazków.
+
+**Akceptacja:** 10 wierszy zielonych; `bash demo.sh` exit 0 i to samo wyjście przy drugim
+uruchomieniu; README nie zawiera ani jednej komendy, która kończy się błędem użycia.
 
 ## Z8 — Docker + Homebrew + release
 
