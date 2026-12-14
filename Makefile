@@ -1,6 +1,6 @@
 PY ?= python3
 
-.PHONY: check fmt test lint type coverage
+.PHONY: check fmt test lint type coverage demo
 
 check: lint type test coverage
 
@@ -19,3 +19,6 @@ test:
 
 coverage:
 	$(PY) -m pytest -q --cov=vramq.admission --cov-report=term-missing --cov-fail-under=100
+
+demo:
+	PY=$(PY) bash demo.sh

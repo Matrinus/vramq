@@ -2,36 +2,44 @@
 
 **Serialise GPU jobs by VRAM budget on a single card.** No daemon, no root, no OOM.
 
-> **Status: v0.1 in development.** The CLI contract below is the specification
-> being implemented (see [`docs/zadania.md`](docs/zadania.md)).
-
-## Why
-
 One 16 GB card, three processes: Ollama holding a 13 GB model, ComfyUI loading
 another one, a training run starting in between. Two of them load weights at the
-same time and you get an out-of-memory error — or, on some drivers, an NVRM hang
-and a frozen desktop. `CUDA_VISIBLE_DEVICES` is manual, `flock` knows nothing
-about VRAM, and Slurm or Kubernetes are a sledgehammer for a workstation.
-
-`vramq` is a **queue with a VRAM budget**: you declare how much memory a job
-needs, and it starts only when the card can actually hold it.
+same time and you get an out-of-memory error. `vramq` is a **queue with a VRAM
+budget**: you declare how much memory a job needs, and it starts only when the
+card can actually hold it.
 
 ## What it does
 
 ```bash
 vramq run --vram 13G -- ollama serve          # holds the reservation while it runs
-vramq run --vram 9G  -- python train.py       # waits until 9 GB is really free
-vramq run --exclusive -- nvidia-smi           # whole card, nothing else admitted
 vramq status                                  # who holds what, who is waiting
-vramq queue                                   # pending jobs, priorities, timeouts
-vramq doctor                                  # state directory, state version, providers
+vramq queue                                   # waiting jobs in admission order
 ```
 
-Output is plain text: `vramq` writes no colors and no ANSI codes, so `NO_COLOR`
-has nothing to disable. `status`, `queue` and `doctor` also accept `--json`.
+`run` starts the command after `--` only when the request fits, and mirrors the
+command's exit code. `status` prints the card, the balance and every entry.
+`queue` prints the waiters in the order they will be considered.
+
+Two more commands exist: `cancel ID|PID` (drop a waiter, or signal a reservation
+that `vramq` started) and `doctor` (state directory, state version, providers).
 
 Sizes accept `K`/`M`/`G` suffixes (`13G`, `512M`, `1536K`), case-insensitive,
-rounded down to whole MB; a bare number means MB.
+rounded down to whole MB; a bare number means MB. Output is plain text with no
+colors and no ANSI codes. `status`, `queue` and `doctor` also accept `--json`.
+
+## Install
+
+There is no PyPI release yet — install the package straight from git:
+
+```bash
+python -m pip install "vramq @ git+https://github.com/Matrinus/vramq"
+python -m pip install "vramq[gpu] @ git+https://github.com/Matrinus/vramq"   # adds NVML
+```
+
+The `[gpu]` extra installs `nvidia-ml-py`, which gives `vramq` the NVML API on a
+Linux NVIDIA host. Without it, `vramq` falls back to parsing `nvidia-smi`, and
+that fallback is also what a very old driver gets. A PyPI release is tracked in
+Z8.
 
 ## How admission works
 
@@ -49,39 +57,117 @@ admit  <=> no exclusive holder
            and requested <= budget
 ```
 
-When per-process usage cannot be read, `pending = committed` (cautious).
-Waiting jobs are ordered by priority, then arrival; only the head of the queue
-is considered, so a small job cannot jump a large one and starve it.
+When per-process usage cannot be read, `pending = committed` (cautious). A
+request bigger than `total - margin` can never fit and is rejected immediately
+instead of waiting. Waiting jobs are ordered by priority, then arrival; only the
+head of the queue is considered, so a small job cannot jump a large one and
+starve it.
 
 Nothing is ever killed by `vramq`: it only decides **when** a job may start. If
 a job dies, its reservation is released in a `finally` block. If `vramq` itself
 is `kill -9`-ed, the supervised child inherits the reservation lock, so the
-reservation stays as long as the child is holding VRAM; the next `status`
-prunes it once that lock is free.
+reservation stays as long as the child is holding VRAM; the next `status` prunes
+it once that lock is free.
 
-State lives in `~/.cache/vramq` (override with `VRAMQ_HOME`) as a single JSON file
-written atomically under an `flock`. No daemon, no open port, no root.
+State lives in `~/.cache/vramq` (override with `VRAMQ_HOME`) as a single JSON
+file written atomically under an `flock`. No daemon, no open port, no root.
 
 ## What it does not do
 
-- It does not free VRAM or preempt running jobs. Freeing memory is the job of the
-  process that allocated it.
-- No multi-node scheduling, no containers orchestration, no MIG partitioning (v0.1).
-- `doctor` does not inspect driver permissions or MIG; it checks the state
-  directory, the state version and which GPU providers answer.
-- Linux + NVIDIA for real admission; macOS works with `VRAMQ_FAKE_GPU` for testing.
+| It does not | Why |
+| --- | --- |
+| Kill or pause someone else's process | Freeing memory is the job of the process that allocated it. `cancel` only signals a process that `vramq` started itself, from its own reservation entry. |
+| Measure VRAM per process (as a number you get) | NVML gives per-process bytes only when it can account for them; `vramq` uses them for the balance, not for a report. |
+| Support MIG partitioning | MIG instances are detected but not partitioned in v0.1. |
+| Reserve VRAM | It reserves a place in the **queue**, never bytes on the card. A process that allocates more than it declared can still OOM. |
+| Handle more than one GPU | Device 0 only; the `nvidia-smi` fallback refuses a multi-GPU machine. |
 
-## Roadmap
+## Integrations
 
-- **v0.1** — reservations, queue, priorities, exclusive mode, doctor, fake provider.
-- **v0.2** — `vramq ollama serve` (reserve by model size), grace period, TUI watch.
-- **v0.3** — per-user limits, Prometheus metrics, "card free" webhook.
-- **v0.4** — multiple cards, proportional sharing.
+Ollama — declare the model size and let the queue wait for the room:
 
-## Contributing
+```bash
+vramq run --vram 13G -- ollama serve
+```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). The admission logic is a pure function
-with a table-driven test suite — a good place to start.
+ComfyUI — take the whole card, so nothing else is admitted while it renders:
+
+```bash
+vramq run --vram 13G --exclusive -- python main.py
+```
+
+systemd — the unit blocks in `ExecStart` until the job is admitted:
+
+```ini
+[Unit]
+Description=Ollama behind vramq
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=vramq run --vram 13G -- ollama serve
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+GitHub Actions — check the runner's card before a GPU step:
+
+```bash
+vramq status --json
+```
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success: the command ran and exited 0, or the read-only command finished. |
+| 1 | `doctor` found a real problem (no provider, or an unusable state directory). |
+| 2 | Usage error: unknown command or flag, a bad size, or a missing command after `--`. |
+| 3 | The VRAM could not be measured (no provider, or free memory unknown). |
+| 4 | `--timeout` expired while the job was still waiting. |
+| 5 | `cancel` found no reservation or waiter for that id or PID. |
+| 6 | The request can never fit on this card (`--dry-run` reports `reject`). |
+| 7 | The state file could not be locked or read, or is newer than this version. |
+| 127 | The command after `--` could not be started (not found). |
+
+## Troubleshooting
+
+**`no GPU provider available: ...`** — all three providers failed, and the
+message lists each reason. Run `vramq doctor` to see the same list sorted out.
+On a machine without an NVIDIA card this is expected; set `VRAMQ_FAKE_GPU` for
+a test.
+
+**`VRAM is unknown`** — a provider answered but did not report total or free
+memory, so no admission decision is possible and `run` exits 3. Check the
+driver first.
+
+**Driver or library?** `nvml (No module named 'pynvml')` is a missing Python
+package: install with the `[gpu]` extra. `nvml: ...` with a driver error means
+the library is there but the driver does not answer; `vramq` then falls back to
+`nvidia-smi`. If both fail, the driver is the problem, not `vramq`.
+
+**`state.json.corrupt-*` files** — the state file was unreadable, so `vramq`
+kept the old bytes under that name, logged a warning and started from an empty
+state. `doctor` lists every such backup. Nothing else is deleted; inspect the
+backup, then remove it by hand.
+
+**A job waits forever.** Someone holds a reservation: `vramq status` shows the
+entry, `vramq queue` shows the order. The entry stays while its lock file
+`~/.cache/vramq/run/<id>.lock` is held, which is exactly as long as the process
+using the VRAM is alive. If the process runs longer than its declaration
+suggests, cancel it with `vramq cancel <id>`, or pick another `--priority`.
+
+## Status
+
+**Status: v0.1.0 (pre-release)**
+
+Z1–Z6 are done: CLI contract and exit codes, the state file with its lock and
+prune, the three GPU providers (`fake`, `nvml`, `smi`), the pure admission
+function with 100% branch coverage, the runner with its queue and exclusive
+mode, and the `status`/`queue`/`cancel`/`doctor` commands. Docker, Homebrew and
+a tagged release are Z8.
 
 ## License
 

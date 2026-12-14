@@ -27,13 +27,21 @@ a reservation without logging it.
 
 ## Rejected alternatives
 
-- *CUDA MPS / MIG partitioning* — requires admin setup and changes the execution
-  model; orthogonal to queueing, planned later.
+- *Killing processes to free VRAM* — we never kill a process, ours or someone
+  else's, to make room. A training run that dies mid-epoch is a data loss, and
+  the decision belongs to the process that allocated the memory. `vramq` delays
+  a start instead; `cancel` signals only an entry it started itself.
+- *CUDA MPS / MIG partitioning* — MIG needs admin setup and changes the execution
+  model; orthogonal to queueing, planned later. v0.1 detects a MIG-enabled card
+  but does not partition it, and no admission decision depends on MIG geometry.
 - *`nvidia-smi` polling only* — parsing text is brittle and slow; NVML is the API.
   `nvidia-smi` stays as a fallback for old drivers.
 - *A socket-based scheduler daemon* — solves multi-machine coordination we do not
   have, at the cost of a service to run.
 - *Detecting VRAM per job after start* — by then the OOM already happened.
+- *A `reserve_pct` knob* — a percentage hides the number the user actually
+  knows (megabytes) and makes the balance depend on the card size. Declared
+  megabytes plus a fixed margin is the whole configuration.
 
 ## Known limits
 
