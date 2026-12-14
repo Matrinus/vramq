@@ -125,7 +125,7 @@ vramq status --json
 | 0 | Success: the command ran and exited 0, or the read-only command finished. |
 | 1 | `doctor` found a real problem (no provider, or an unusable state directory). |
 | 2 | Usage error: unknown command or flag, a bad size, or a missing command after `--`. |
-| 3 | The VRAM could not be measured (no provider, or free memory unknown). |
+| 3 | `run` (or `run --dry-run`) could not measure the VRAM: no provider, or free memory unknown. `status` stays exit 0 and reports `gpu: null`. |
 | 4 | `--timeout` expired while the job was still waiting. |
 | 5 | `cancel` found no reservation or waiter for that id or PID. |
 | 6 | The request can never fit on this card (`--dry-run` reports `reject`). |
