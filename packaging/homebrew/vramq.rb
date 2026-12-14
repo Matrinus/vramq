@@ -7,9 +7,9 @@ class Vramq < Formula
   desc "Serialise GPU jobs by VRAM budget on a single card"
   homepage "https://github.com/Matrinus/vramq"
   url "https://github.com/Matrinus/vramq/releases/download/v0.1.0/vramq-0.1.0.tar.gz"
-  # sha256 of the sdist built locally from commit for v0.1.0. CI rebuilds the
-  # sdist, so re-check this hash against the release asset before the tap goes
-  # live.
+  # sdist builds are not byte-reproducible, so a hash computed locally does not
+  # match the asset CI builds. The release notes print the authoritative
+  # sha256sum of every asset; paste it here before the tap goes live.
   sha256 "742986e051376e35adcec6f4cf10d340cab2a8fa137711227cfabae22e68c0c4"
   license "MIT"
 

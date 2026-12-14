@@ -60,6 +60,14 @@ jobs:
           pathlib.Path("NOTES.md").write_text("\n".join(body).strip() + "\n", encoding="utf-8")
           PY
           cat NOTES.md
+          {
+            echo
+            echo "SHA-256 of the release assets (use this in the Homebrew formula):"
+            echo
+            echo '```'
+            sha256sum dist/*
+            echo '```'
+          } >> NOTES.md
 
       - name: GitHub Release
         uses: softprops/action-gh-release@v2
