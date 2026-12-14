@@ -27,6 +27,11 @@ Sizes accept `K`/`M`/`G` suffixes (`13G`, `512M`, `1536K`), case-insensitive,
 rounded down to whole MB; a bare number means MB. Output is plain text with no
 colors and no ANSI codes. `status`, `queue` and `doctor` also accept `--json`.
 
+`run`, `status`, `queue` and `doctor` take `--provider {auto,fake,nvml,smi}`.
+The default `auto` tries `fake` (only when `VRAMQ_FAKE_GPU` is set), then `nvml`,
+then `smi`. A provider you name yourself is used or fails: if it cannot answer,
+the command exits 3 with that provider's reason instead of falling back.
+
 ## Install
 
 There is no PyPI release yet — install the package straight from git:
@@ -38,8 +43,27 @@ python -m pip install "vramq[gpu] @ git+https://github.com/Matrinus/vramq"   # a
 
 The `[gpu]` extra installs `nvidia-ml-py`, which gives `vramq` the NVML API on a
 Linux NVIDIA host. Without it, `vramq` falls back to parsing `nvidia-smi`, and
-that fallback is also what a very old driver gets. A PyPI release is tracked in
-Z8.
+that fallback is also what a very old driver gets.
+
+A PyPI release and a Homebrew tap come after the first release; the formula
+skeleton is in `packaging/homebrew/vramq.rb` and no tap exists yet.
+
+## Docker
+
+The image is CPU-only: it has no NVML and no `nvidia-smi`, so it does not see
+the GPU. Inside the container only the `fake` provider can answer. Use the image
+to try the CLI and to keep one state file on a volume:
+
+```bash
+docker build -t vramq .
+docker run --rm -e VRAMQ_FAKE_GPU=16000,16000 -v vramq-state:/state vramq status
+docker run --rm -e VRAMQ_FAKE_GPU=16000,16000 -v vramq-state:/state vramq run --vram 9G -- sleep 1
+```
+
+The state lives in `/state`, which is a volume, so several containers see the
+same queue. This is a demonstration of the queue and of the shared state: the
+container cannot measure a card it cannot see, so it cannot queue work on a real
+GPU.
 
 ## How admission works
 
@@ -163,11 +187,16 @@ suggests, cancel it with `vramq cancel <id>`, or pick another `--priority`.
 
 **Status: v0.1.0 (pre-release)**
 
-Z1–Z6 are done: CLI contract and exit codes, the state file with its lock and
+Z1–Z7 are done: CLI contract and exit codes, the state file with its lock and
 prune, the three GPU providers (`fake`, `nvml`, `smi`), the pure admission
 function with 100% branch coverage, the runner with its queue and exclusive
-mode, and the `status`/`queue`/`cancel`/`doctor` commands. Docker, Homebrew and
-a tagged release are Z8.
+mode, the `status`/`queue`/`cancel`/`doctor` commands, and a demo that needs no
+GPU. Z8 adds the CPU-only Docker image, the release workflow and the Homebrew
+formula skeleton.
+
+Nothing is published yet. The installer is the git URL above; PyPI publishing
+is commented out in the release workflow (`TODO(pypi)`), and the Homebrew tap
+starts after the first GitHub Release.
 
 ## License
 

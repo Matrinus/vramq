@@ -16,6 +16,7 @@ from typing import Any
 from vramq import __version__, runner
 from vramq.admission import queue_order
 from vramq.gpu import Gpu, GpuConfigError, ProviderUnavailable, get_provider
+from vramq.runner import EXIT_UNKNOWN_VRAM
 from vramq.state import (
     CURRENT_VERSION,
     State,
@@ -94,15 +95,26 @@ def _available_mb(state: State, gpu: Gpu | None) -> int | None:
     return max(0, gpu.free_mb - pending)
 
 
-def _snapshot() -> tuple[str, Gpu | None, str | None]:
+def _snapshot(name: str = "auto") -> tuple[str, Gpu | None, str | None]:
     try:
-        provider = get_provider()
-    except ProviderUnavailable as exc:
+        provider = get_provider(name)
+    except (ProviderUnavailable, ValueError) as exc:
         return "none", None, str(exc)
     try:
         return provider.name, provider.read(), None
     except (ProviderUnavailable, GpuConfigError) as exc:
         return provider.name, None, str(exc)
+
+
+def _explicit_provider_error(name: str) -> str | None:
+    """Read a provider the user named; return its failure reason, or None."""
+    if name == "auto":
+        return None
+    try:
+        get_provider(name).read()
+    except (ProviderUnavailable, GpuConfigError) as exc:
+        return str(exc)
+    return None
 
 
 def _entries(state: State, collection: str) -> list[dict[str, Any]]:
@@ -137,14 +149,18 @@ def _print_json(document: dict[str, Any]) -> None:
     print(json.dumps(document, sort_keys=True))
 
 
-def status(as_json: bool = False) -> int:
+def status(as_json: bool = False, provider_name: str = "auto") -> int:
     """Show the card and the queue; ``read()`` prunes dead entries first."""
     try:
         state = StateStore().read()
     except (StateLockTimeout, StateVersionError) as exc:
         print(f"state error: {exc}", file=sys.stderr)
         return EXIT_STATE
-    provider, gpu, error = _snapshot()
+    explicit_error = _explicit_provider_error(provider_name)
+    if explicit_error is not None:
+        print(f"provider {provider_name}: {explicit_error}", file=sys.stderr)
+        return EXIT_UNKNOWN_VRAM
+    provider, gpu, error = _snapshot(provider_name)
     available = _available_mb(state, gpu)
     reservations = _entries(state, "reservations")
     waiters = _entries(state, "waiters")
@@ -191,13 +207,17 @@ def status(as_json: bool = False) -> int:
     return EXIT_OK
 
 
-def queue(as_json: bool = False) -> int:
+def queue(as_json: bool = False, provider_name: str = "auto") -> int:
     """List waiters in admission order, numbered from 1."""
     try:
         state = StateStore().read()
     except (StateLockTimeout, StateVersionError) as exc:
         print(f"state error: {exc}", file=sys.stderr)
         return EXIT_STATE
+    explicit_error = _explicit_provider_error(provider_name)
+    if explicit_error is not None:
+        print(f"provider {provider_name}: {explicit_error}", file=sys.stderr)
+        return EXIT_UNKNOWN_VRAM
     rows = []
     for position, wid in enumerate(queue_order(state), start=1):
         entry = state["waiters"][wid]
@@ -313,7 +333,7 @@ def cancel(target: str, grace: float = 10.0) -> int:
     return EXIT_NO_ENTRY
 
 
-def doctor(as_json: bool = False) -> int:
+def doctor(as_json: bool = False, provider_name: str = "auto") -> int:
     """Check the state directory and every provider; exit 1 on real problems."""
     problems: list[str] = []
     warnings: list[str] = []
@@ -353,8 +373,9 @@ def doctor(as_json: bool = False) -> int:
     for name in corrupt:
         warnings.append(f"corrupt state backup kept: {name}")
 
+    names = _PROVIDER_NAMES if provider_name == "auto" else (provider_name,)
     providers: dict[str, dict[str, Any]] = {}
-    for name in _PROVIDER_NAMES:
+    for name in names:
         try:
             snapshot = get_provider(name).read()
         except (ProviderUnavailable, GpuConfigError) as exc:
@@ -379,6 +400,8 @@ def doctor(as_json: bool = False) -> int:
                 "problems": problems,
             }
         )
+        if provider_name != "auto" and not providers[provider_name]["ok"]:
+            return EXIT_UNKNOWN_VRAM
         return EXIT_PROBLEMS if problems else EXIT_OK
 
     print(f"home: {home} ({'writable' if writable else 'not writable'})")
@@ -394,12 +417,30 @@ def doctor(as_json: bool = False) -> int:
     for problem in problems:
         print(f"problem: {problem}")
     print("doctor: problems found" if problems else "doctor: ok")
+    if provider_name != "auto" and not providers[provider_name]["ok"]:
+        return EXIT_UNKNOWN_VRAM
     return EXIT_PROBLEMS if problems else EXIT_OK
+
+
+def _add_provider(parser: argparse.ArgumentParser) -> None:
+    """Same ``--provider`` after the subcommand; omitted means "use the global one"."""
+    parser.add_argument(
+        "--provider",
+        choices=_PROVIDER_NAMES + ("auto",),
+        default=argparse.SUPPRESS,
+        help="GPU provider to use (default: auto)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vramq")
     parser.add_argument("--version", action="version", version=f"vramq {__version__}")
+    parser.add_argument(
+        "--provider",
+        choices=_PROVIDER_NAMES + ("auto",),
+        default="auto",
+        help="GPU provider to use (default: auto)",
+    )
     commands = parser.add_subparsers(dest="command")
 
     run_parser = commands.add_parser("run", help="run a command under the VRAM gate")
@@ -411,13 +452,16 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--grace", type=float, default=10.0, metavar="S")
     run_parser.add_argument("--margin", type=int, default=512, metavar="MB")
     run_parser.add_argument("--dry-run", action="store_true", help="decide without writing state")
+    _add_provider(run_parser)
     run_parser.add_argument("cmd", nargs=argparse.REMAINDER)
 
     status_parser = commands.add_parser("status", help="show the card and the queue")
     status_parser.add_argument("--json", action="store_true")
+    _add_provider(status_parser)
 
     queue_parser = commands.add_parser("queue", help="list waiting jobs in admission order")
     queue_parser.add_argument("--json", action="store_true")
+    _add_provider(queue_parser)
 
     cancel_parser = commands.add_parser("cancel", help="cancel a waiter or a reservation")
     cancel_parser.add_argument("target", metavar="ID|PID")
@@ -425,6 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor_parser = commands.add_parser("doctor", help="check state and GPU providers")
     doctor_parser.add_argument("--json", action="store_true")
+    _add_provider(doctor_parser)
     return parser
 
 
@@ -451,15 +496,16 @@ def main(argv: list[str] | None = None) -> int:
             grace=namespace.grace,
             margin_mb=namespace.margin,
             dry_run=namespace.dry_run,
+            provider=namespace.provider,
         )
     if namespace.command == "status":
-        return status(as_json=namespace.json)
+        return status(as_json=namespace.json, provider_name=namespace.provider)
     if namespace.command == "queue":
-        return queue(as_json=namespace.json)
+        return queue(as_json=namespace.json, provider_name=namespace.provider)
     if namespace.command == "cancel":
         return cancel(namespace.target, grace=namespace.grace)
     if namespace.command == "doctor":
-        return doctor(as_json=namespace.json)
+        return doctor(as_json=namespace.json, provider_name=namespace.provider)
     return EXIT_OK
 
 

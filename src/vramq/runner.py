@@ -244,13 +244,19 @@ def run(
     grace: float = 10.0,
     margin_mb: int = 512,
     dry_run: bool = False,
-    provider: Provider | None = None,
+    provider: Provider | str | None = None,
     store: StateStore | None = None,
 ) -> int:
-    """Run ``command`` under the admission gate and return the exit code to use."""
+    """Run ``command`` under the admission gate and return the exit code to use.
+
+    ``provider`` may be a provider name (``auto``, ``fake``, ``nvml``, ``smi``);
+    an explicitly named provider that does not work is exit 3, never a fallback.
+    """
     try:
         if provider is None:
             provider = get_provider()
+        elif isinstance(provider, str):
+            provider = get_provider(provider)
         if store is None:
             store = StateStore()
         return _run(
