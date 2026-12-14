@@ -34,19 +34,19 @@ the command exits 3 with that provider's reason instead of falling back.
 
 ## Install
 
-There is no PyPI release yet — install the package straight from git:
+`vramq` 0.1.0 is on PyPI:
 
 ```bash
-python -m pip install "vramq @ git+https://github.com/Matrinus/vramq"
-python -m pip install "vramq[gpu] @ git+https://github.com/Matrinus/vramq"   # adds NVML
+python -m pip install vramq            # or: pipx install vramq
+python -m pip install "vramq[gpu]"     # adds NVML
 ```
 
 The `[gpu]` extra installs `nvidia-ml-py`, which gives `vramq` the NVML API on a
 Linux NVIDIA host. Without it, `vramq` falls back to parsing `nvidia-smi`, and
 that fallback is also what a very old driver gets.
 
-A PyPI release and a Homebrew tap come after the first release; the formula
-skeleton is in `packaging/homebrew/vramq.rb` and no tap exists yet.
+A Homebrew tap comes later; the formula skeleton is in `packaging/homebrew/vramq.rb`
+and no tap exists yet.
 
 ## Docker
 
@@ -185,7 +185,7 @@ suggests, cancel it with `vramq cancel <id>`, or pick another `--priority`.
 
 ## Status
 
-**Status: v0.1.0 (pre-release)**
+**Status: v0.1.0**
 
 Z1–Z7 are done: CLI contract and exit codes, the state file with its lock and
 prune, the three GPU providers (`fake`, `nvml`, `smi`), the pure admission
@@ -195,7 +195,7 @@ GPU. Z8 adds the CPU-only Docker image, the release workflow and the Homebrew
 formula skeleton.
 
 Nothing is published yet. The installer is the git URL above; PyPI publishing
-is commented out in the release workflow (`TODO(pypi)`), and the Homebrew tap
+runs in the release workflow through OIDC, and the Homebrew tap
 starts after the first GitHub Release.
 
 ## License

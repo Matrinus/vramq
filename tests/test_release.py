@@ -81,14 +81,16 @@ def test_4_workflow_builds_checks_and_releases() -> None:
     assert "contents: write" in text
 
 
-def test_5_publishing_to_pypi_is_commented_out() -> None:
+def test_5_publishing_to_pypi_uses_oidc_only() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert "# TODO(pypi)" in text
     assert "pypa/gh-action-pypi-publish" in text
+    assert "environment: pypi" in text
+    assert "id-token: write" in text
+    assert "TODO(pypi)" not in text
     for line in text.splitlines():
         if "pypa/gh-action-pypi-publish" in line or "environment: pypi" in line:
-            assert line.lstrip().startswith("#"), line
-    assert "#     id-token: write" in text
+            assert not line.lstrip().startswith("#"), line
+    assert "password" not in text.lower(), "PyPI publication must not use a stored token"
 
 
 def test_6_readme_has_an_honest_docker_section() -> None:
@@ -112,7 +114,8 @@ def test_7_formula_skeleton_has_a_hash_of_a_real_sdist() -> None:
     assert "Skeleton" in text and "not audited" in text
 
 
-def test_8_readme_status_is_the_pre_release_and_no_pipx() -> None:
+def test_8_readme_status_matches_the_package_and_names_pypi() -> None:
     text = README.read_text(encoding="utf-8")
-    assert f"**Status: v{vramq.__version__} (pre-release)**" in text
-    assert "pipx install vramq" not in text
+    assert f"**Status: v{vramq.__version__}**" in text
+    assert "pre-release" not in text
+    assert "TODO(pypi)" not in text

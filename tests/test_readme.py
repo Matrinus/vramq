@@ -196,9 +196,9 @@ def test_7_demo_stays_out_of_the_default_cache_dir(tmp_path: Path) -> None:
 
 def test_8_readme_has_no_forbidden_install_or_formula() -> None:
     text = README.read_text(encoding="utf-8")
-    assert "pipx install vramq" not in text
     assert "reserve_pct" not in text
-    assert "git+https://github.com/Matrinus/vramq" in text
+    assert "python -m pip install vramq" in text
+    assert "no PyPI release" not in text, "0.1.0 is published; the README must say so"
 
 
 def test_9_design_notes_the_rejected_alternatives() -> None:
