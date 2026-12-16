@@ -5,13 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Linux only: macOS runners on a private repo cost 10x minutes and queued
+        # until cancelled, turning pushes red. macOS is covered by local make check.
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
