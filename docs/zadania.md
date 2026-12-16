@@ -499,3 +499,85 @@ uruchomieniu; README nie zawiera ani jednej komendy, która kończy się błęde
 **Zakres:** Dockerfile (bez GPU, tylko fake provider — dokumentowane), formula Homebrew, workflow release, tag v0.1.0.
 
 **Akceptacja:** Obraz buduje się i `docker run --rm vramq status --provider fake` działa; formula przechodzi `brew audit`.
+
+## Z9 — multi-GPU: `--device N`, stan v2, kolejka per karta (0.2.0)
+
+**Cel v0.2:** `vramq` obsługuje więcej niż jedną kartę: każda komenda przyjmuje `--device N` (domyślnie 0),
+rezerwacje i waitery niosą numer karty, a kolejka i bilans liczą się per karta. Bez taga i publikacji.
+
+### gpu.py
+
+- `Gpu` dostaje ostatnie pole `index: int = 0` (stare wywołania pozycyjne zostają ważne).
+- Każdy provider: `__init__(..., index: int = 0)` oraz `device_count() -> int`; `read() -> Gpu` zwraca snapshot
+  **swojego** indeksu (`Gpu.index == index`).
+- **Fake:** `VRAMQ_FAKE_GPU="16000,16000;8000,6000"` — `;` rozdziela karty, każda część w starym formacie
+  `TOTAL,FREE[,EXTERNAL[,NAME]]`. Stary string bez `;` = jedna karta. Pusta część (np. `"...;"`) → `GpuConfigError`.
+  `device_count()` = liczba części (bez walidacji wartości — walidacja przy `read`). `read()` z indeksem
+  `>= count` → `ProviderUnavailable(f"device {index} not found ({count} devices)")`.
+- **NVML:** `device_count()` = `nvmlDeviceGetCount()` (brak atrybutu → 1); `read()` bierze
+  `nvmlDeviceGetHandleByIndex(index)`; reszta jak teraz (per-procesy, sentinel).
+- **SMI:** `device_count()` przez `--query-gpu=index --format=csv,noheader,nounits` (liczba wierszy);
+  `read()` woła obie dotychczasowe kwerendy z `-i str(index)` przed `--query-...`. Na `multi.txt` (2 karty):
+  count 2, `read(index=1)` → RTX 3060 12288/12000; `single.txt` → count 1. Timeout/LC_ALL/komunikaty bez zmian.
+
+### state.py — schemat v2 z migracją
+
+- `CURRENT_VERSION = 2`; `Reservation` i `Waiter` dostają `device: int`. `add_reservation(..., device: int = 0)`,
+  `add_waiter(..., device: int = 0)` (reszta sygnatur bez zmian, domyślne 0).
+- Odczyt pliku `version: 1`: wpisy bez `device` traktuj jak `device: 0` (w pamięci); przy najbliższym `mutate`
+  plik zapisuje się jako `version: 2` z `device` w każdym wpisie. **Żadnych danych nie gubić.** `version > 2` →
+  `StateVersionError` jak dotąd. `_validate`: w v2 `device` musi być `int >= 0` (inaczej to samo co dotychczas dla
+  złego kształtu — nie wyjątek w głąb).
+- Reszta (lock, prune, hold, atomic write) bez zmian.
+
+### admission.py
+
+- `evaluate(request, state, gpu, *, margin_mb=..., device: int = 0)` i `next_to_admit(state, gpu, *, margin_mb=..., device: int = 0)`:
+  liczą tylko wpisy z `entry.get("device", 0) == device`. `queue_order(state, *, device: int = 0)` filtruje waitery po karcie.
+  Stare wywołania bez `device` → 0 (wszystkie istniejące testy mają wpisy bez `device` → liczone jak 0).
+
+### runner.py + cli.py
+
+- Globalna opcja `--device N` (int, `>= 0`, domyślnie 0; ujemna → exit 2) dla `run`, `status`, `queue`, `cancel`, `doctor`.
+- Po rozwiązaniu providera: sprawdź `device_count()`; indeks spoza zakresu → stderr `device {N} not found ({count} devices)`,
+  **exit 3**. `run` zapisuje `device` w rezerwacji i waiterze, woła `evaluate`/`next_to_admit` z `device`.
+- `status`/`queue` pokazują tylko wpisy wybranej karty (nagłówek `status` zawiera linię `device: {N} of {count}`);
+  `--json` tych komend dostaje pole `"device": N`, entries bez zmian kształtu (bez nowego pola w entries — device
+  jest w top-level). `doctor` wypisuje `device: {N} of {count}`. `cancel ID` szuka wpisu tylko na wybranej karcie;
+  wpis istnieje na innej → exit 5 `not found` (jak nieznane ID).
+
+### README, CHANGELOG, wersja
+
+- Wersja `0.2.0`: `pyproject.toml`, `src/vramq/__init__.py`, `CHANGELOG.md` (`## [0.2.0] - 2026-12-16`, Added),
+  `README.md` `**Status: v0.2.0**`. `tests/test_release.py`/`tests/test_readme.py`: popraw tylko asercje na
+  starą wersję/status (nie zmieniaj logiki testów).
+- README sekcja *Status*: usuń nieprawdziwe zdania („Nothing is published yet", „Z1–Z7 are done") — napisz prawdę:
+  0.1.0 jest na PyPI, 0.2.0 to multi-GPU i będzie wydane później; krótko co robi 0.2.0.
+- README: w *What it does* zdanie o `--device N`; **usuń** wiersz „Handle more than one GPU" z tabeli *What it
+  does not do* (albo zamień na prawdę o tym, że NVML/SMI widzą wiele kart, a `--device` wybiera jedną na komendę);
+  nowa krótka sekcja `## Multiple GPUs` z przykładami `VRAMQ_FAKE_GPU="16000,16000;8000,6000"`,
+  `vramq status --device 1`, `vramq run --device 1 --vram 6G -- ...`.
+- README *Install*: nadal „0.1.0 is on PyPI"; dopisz, że 0.2.0 pojawi się po wydaniu (nie `pipx install`-owych kłamstw).
+
+### Testy (`tests/test_multi_gpu.py`, 12 przypadków; reszta suity ma zostać zielona)
+
+| # | przypadek | oczekiwanie |
+|---|---|---|
+| 1 | FakeProvider: `"16000,16000"`; `"16000,16000;8000,6000"`; `"16000,16000;8000,6000;4000,3800,200,RTX"` | count 1/2/3; `read().index` i wartości jak w spec; stary format bez `;` działa |
+| 2 | FakeProvider `index=2` przy 2 kartach | `ProviderUnavailable` z `device 2 not found (2 devices)` |
+| 3 | FakeProvider `"16000,16000;"` | `GpuConfigError` |
+| 4 | NvmlProvider z falszywym modułem (2 urządzenia, różne total/free) | count 2; `read()` z index 0 i 1 daje właściwe karty i `index`; moduł bez `nvmlDeviceGetCount` → count 1 |
+| 5 | SmiProvider na `multi.txt` i `single.txt` | count 2 / 1; `index=1` → 12288/12000, `index=0` → 24564/24000; wywołania zawierają `-i` |
+| 6 | StateStore: plik v1 z rezerwacją i waiterem bez `device` → read → mutate | read: wpisy mają device 0 (w pamięci); po mutate plik ma `"version": 2`, oba wpisy z `"device": 0`, dane i `next_seq` bez zmian |
+| 7 | StateStore: `version: 3`; `add_reservation(device=1)` i odczyt | `StateVersionError`; rezerwacja z `device: 1` zapisana i wczytana |
+| 8 | admission: rezerwacja na device 1 nie blokuje `evaluate(..., device=0)`; waiter device 1 nie jest `ahead` dla device 0; `next_to_admit(device=1)` widzi tylko swoją kartę | wyniki wg spec |
+| 9 | CLI `run --device 1 --vram 7000 --dry-run -- true` i `--vram 7500` na fake 2 kartach (device 1: 8000 total) | 7000 → `run` (7488 dostępne); 7500 → `reject` (exit 6) |
+| 10 | CLI `status --json --device 1` po utworzeniu rezerwacji na device 1 (przez CLI w tle lub bezpośrednio stanem) | top-level `"device": 1`; widać tylko wpisy karty 1 |
+| 11 | CLI `status --device 5` na fake z 2 kartami | exit 3, stderr `device 5 not found (2 devices)`, stdout puste |
+| 12 | CLI `cancel <id z device 1> --device 0` | exit 5 |
+
+**Czego NIE robić:** nie ruszaj `demo.sh` (chyba że README tego wymaga — wtedy zaktualizuj `docs/demo.txt`/testy
+README), nie zmieniaj `version` w stanach na inne niż 1→2, nie dodawaj zależności, nie twórz taga, nie publikuj.
+`make check` (coverage 100% bez wyjątków) musi być zielone.
+
+**Akceptacja:** `make check` zielone (104 + 12 nowych), `bash demo.sh` exit 0 i identyczny, commit + push, wpis w `PROGRESS.md`.
