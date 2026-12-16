@@ -56,6 +56,7 @@ def _reserve(
     snapshot: Gpu,
     margin_mb: int,
     waiter: tuple[str, int] | None,
+    device: int,
 ) -> tuple[Decision, str | None]:
     """Decide and, when admitted, commit the reservation in one transaction.
 
@@ -66,11 +67,11 @@ def _reserve(
     outcome: dict[str, object] = {}
 
     def mutate(state: State) -> None:
-        decision = evaluate(request, state, snapshot, margin_mb=margin_mb)
+        decision = evaluate(request, state, snapshot, margin_mb=margin_mb, device=device)
         outcome["decision"] = decision
         if decision.verdict != "run":
             return
-        order = queue_order(state)
+        order = queue_order(state, device=device)
         if waiter is not None:
             if not order or order[0] != waiter[0]:
                 return
@@ -93,6 +94,7 @@ def _reserve(
             seq=seq,
             command=list(command),
             started_at=_timestamp(),
+            device=device,
         )
         outcome["rid"] = rid
 
@@ -166,12 +168,13 @@ def _run(
     margin_mb: int,
     provider: Provider,
     store: StateStore,
+    device: int = 0,
     dry_run: bool = False,
 ) -> int:
     request = Request(vram_mb=vram_mb, exclusive=exclusive, priority=priority)
     if dry_run:
         snapshot = provider.read()
-        decision = evaluate(request, store.read(), snapshot, margin_mb=margin_mb)
+        decision = evaluate(request, store.read(), snapshot, margin_mb=margin_mb, device=device)
         print(f"{decision.verdict}: {decision.reason}")
         return EXIT_NEVER_FITS if decision.verdict == "reject" else 0
     deadline = time.monotonic() + timeout if timeout > 0 else None
@@ -193,7 +196,7 @@ def _run(
                 if waiter_id is not None and waiter_seq is not None
                 else None
             )
-            decision, rid = _reserve(store, request, command, snapshot, margin_mb, waiter)
+            decision, rid = _reserve(store, request, command, snapshot, margin_mb, waiter, device)
             if decision.verdict == "reject":
                 print(decision.reason, file=sys.stderr)
                 return EXIT_NEVER_FITS
@@ -214,6 +217,7 @@ def _run(
                     exclusive=exclusive,
                     priority=priority,
                     command=list(command),
+                    device=device,
                 )
                 waiter_id = str(entry["id"])
                 waiter_seq = int(entry["seq"])
@@ -244,19 +248,28 @@ def run(
     grace: float = 10.0,
     margin_mb: int = 512,
     dry_run: bool = False,
+    device: int = 0,
     provider: Provider | str | None = None,
     store: StateStore | None = None,
 ) -> int:
-    """Run ``command`` under the admission gate and return the exit code to use.
+    """Run ``command`` under the admission gate on ``device`` and return the
+    exit code to use.
 
     ``provider`` may be a provider name (``auto``, ``fake``, ``nvml``, ``smi``);
     an explicitly named provider that does not work is exit 3, never a fallback.
     """
     try:
         if provider is None:
-            provider = get_provider()
+            provider = get_provider(index=device)
         elif isinstance(provider, str):
-            provider = get_provider(provider)
+            provider = get_provider(provider, device)
+        count = provider.device_count()
+        if device >= count:
+            print(
+                f"device {device} not found ({count} devices)",
+                file=sys.stderr,
+            )
+            return EXIT_UNKNOWN_VRAM
         if store is None:
             store = StateStore()
         return _run(
@@ -268,6 +281,7 @@ def run(
             poll_interval=poll_interval,
             grace=grace,
             margin_mb=margin_mb,
+            device=device,
             provider=provider,
             store=store,
             dry_run=dry_run,

@@ -3,6 +3,11 @@
 Importing this module must stay cheap and hardware-free: ``pynvml`` is imported
 inside :meth:`NvmlProvider.read` and ``nvidia-smi`` is only started when a
 snapshot is actually requested.
+
+Every provider works on one device (``index``). ``device_count()`` tells the
+caller how many devices the machine has; out-of-range reads raise
+:class:`ProviderUnavailable` with the contract's ``device N not found (C
+devices)`` message.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ class Gpu:
     free_mb: int
     external_mb: int
     external_known: bool
+    index: int = 0  # position of the device in the machine (0 = first)
 
 
 class ProviderUnavailable(RuntimeError):
@@ -44,39 +50,65 @@ class GpuConfigError(RuntimeError):
 class Provider(Protocol):
     name: str
 
+    def device_count(self) -> int: ...
+
     def read(self) -> Gpu: ...
 
 
 class FakeProvider:
-    """Snapshot from ``VRAMQ_FAKE_GPU="TOTAL,FREE[,EXTERNAL[,NAME]]"``."""
+    """Snapshot from ``VRAMQ_FAKE_GPU``; devices separated by ``;``.
+
+    Each device keeps the old ``TOTAL,FREE[,EXTERNAL[,NAME]]`` format, so a
+    single-device string stays valid. ``device_count()`` only counts the
+    ``;``-separated parts; values are validated when a snapshot is read.
+    """
 
     name = "fake"
 
-    def __init__(self, spec: str | None = None) -> None:
+    def __init__(self, spec: str | None = None, index: int = 0) -> None:
         self._spec = spec
+        self._index = index
 
-    def read(self) -> Gpu:
+    def _raw(self) -> str:
         raw = self._spec if self._spec is not None else os.environ.get(FAKE_ENV)
         if raw is None or not raw.strip():
             raise ProviderUnavailable(f"{FAKE_ENV} not set")
-        parts = [part.strip() for part in raw.split(",", 3)]
-        if len(parts) < 2:
+        return raw
+
+    def device_count(self) -> int:
+        return len(self._raw().split(";"))
+
+    def read(self) -> Gpu:
+        raw = self._raw()
+        parts = raw.split(";")
+        if self._index >= len(parts):
+            raise ProviderUnavailable(f"device {self._index} not found ({len(parts)} devices)")
+        # Validate every device so a broken config is reported, not hidden
+        # behind the one device being read.
+        for part in parts:
+            self._parse(raw, part)
+        return self._parse(raw, parts[self._index])
+
+    def _parse(self, raw: str, part: str) -> Gpu:
+        fields = [field.strip() for field in part.split(",", 3)]
+        if not part.strip() or len(fields) < 2:
             raise GpuConfigError(f"{FAKE_ENV}: expected TOTAL,FREE[,EXTERNAL[,NAME]], got {raw!r}")
         try:
-            total_mb = int(parts[0])
-            free_mb = int(parts[1])
-            external_mb = int(parts[2]) if len(parts) > 2 and parts[2] else 0
+            total_mb = int(fields[0])
+            free_mb = int(fields[1])
+            external_mb = int(fields[2]) if len(fields) > 2 and fields[2] else 0
         except ValueError:
             raise GpuConfigError(
                 f"{FAKE_ENV}: memory values must be integers, got {raw!r}"
             ) from None
-        name = parts[3] if len(parts) > 3 and parts[3] else self.name
+        name = fields[3] if len(fields) > 3 and fields[3] else self.name
         return Gpu(
             name=name,
             total_mb=total_mb,
             free_mb=free_mb,
             external_mb=external_mb,
             external_known=True,
+            index=self._index,
         )
 
 
@@ -95,19 +127,39 @@ _MEMORY_UNAVAILABLE = 2**64 - 1
 
 
 class NvmlProvider:
-    """Snapshot of device 0 through NVML, with optional injected module."""
+    """Snapshot of one device through NVML, with optional injected module."""
 
     name = "nvml"
 
-    def __init__(self, module: Any = None, pid: int | None = None) -> None:
+    def __init__(self, module: Any = None, pid: int | None = None, index: int = 0) -> None:
         self._module = module
         self._pid = pid
+        self._index = index
 
-    def read(self) -> Gpu:
+    def _module_or_raise(self) -> Any:
         try:
-            module = self._module if self._module is not None else _nvml_module()
+            return self._module if self._module is not None else _nvml_module()
         except ImportError as exc:
             raise ProviderUnavailable(str(exc)) from exc
+
+    def device_count(self) -> int:
+        module = self._module_or_raise()
+        try:
+            module.nvmlInit()
+        except Exception as exc:
+            raise ProviderUnavailable(f"nvml: {exc}") from exc
+        try:
+            count = getattr(module, "nvmlDeviceGetCount", None)
+            if count is None:
+                return 1
+            return int(count())
+        finally:
+            shutdown = getattr(module, "nvmlShutdown", None)
+            if shutdown is not None:
+                shutdown()
+
+    def read(self) -> Gpu:
+        module = self._module_or_raise()
         try:
             module.nvmlInit()
         except Exception as exc:
@@ -126,14 +178,14 @@ class NvmlProvider:
                 shutdown()
 
     def _snapshot(self, module: Any) -> Gpu:
-        handle = module.nvmlDeviceGetHandleByIndex(0)
+        handle = module.nvmlDeviceGetHandleByIndex(self._index)
         name = _as_text(module.nvmlDeviceGetName(handle))
         info = module.nvmlDeviceGetMemoryInfo(handle)
         total_mb = int(info.total) // (1024 * 1024)
         free_mb = int(info.free) // (1024 * 1024)
         query = _process_query(module)
         if query is None:
-            return Gpu(name, total_mb, free_mb, 0, False)
+            return Gpu(name, total_mb, free_mb, 0, False, self._index)
         own_pid = self._pid if self._pid is not None else os.getpid()
         external_bytes = 0
         known = True
@@ -147,7 +199,14 @@ class NvmlProvider:
                 known = False
                 continue
             external_bytes += used
-        return Gpu(name, total_mb, free_mb, external_bytes // (1024 * 1024), known)
+        return Gpu(
+            name,
+            total_mb,
+            free_mb,
+            external_bytes // (1024 * 1024),
+            known,
+            self._index,
+        )
 
 
 def _process_query(module: Any) -> Any:
@@ -159,24 +218,31 @@ def _process_query(module: Any) -> Any:
 
 
 class SmiProvider:
-    """Snapshot from the ``nvidia-smi`` CLI; refuses multi-GPU machines."""
+    """Snapshot from the ``nvidia-smi`` CLI for one device (``-i <index>``)."""
 
     name = "smi"
 
-    def __init__(self, binary: str = "nvidia-smi", pid: int | None = None) -> None:
+    def __init__(self, binary: str = "nvidia-smi", pid: int | None = None, index: int = 0) -> None:
         self._binary = binary
         self._pid = pid
+        self._index = index
+
+    def device_count(self) -> int:
+        out = self._run(["--query-gpu=index", "--format=csv,noheader,nounits"])
+        rows = [row for row in csv.reader(io.StringIO(out)) if row]
+        return len(rows)
 
     def read(self) -> Gpu:
+        prefix = ["-i", str(self._index)]
         gpu_csv = self._run(
-            ["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]
+            [*prefix, "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]
         )
         rows = [row for row in csv.reader(io.StringIO(gpu_csv)) if row]
         if not rows:
             raise ProviderUnavailable("smi: nvidia-smi reported no GPU")
-        if len(rows) > 1:
-            raise ProviderUnavailable("smi: multi-GPU is not supported yet")
-        row = rows[0]
+        # ``-i`` already filters to one device on real hardware; if the tool
+        # still lists every device, pick the row of the requested index.
+        row = rows[self._index] if self._index < len(rows) else rows[0]
         try:
             name = row[0].strip()
             total_mb = _mb(row[1])
@@ -185,11 +251,18 @@ class SmiProvider:
             raise ProviderUnavailable(f"smi: unexpected GPU output: {row!r}") from None
         try:
             apps_csv = self._run(
-                ["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]
+                [*prefix, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]
             )
         except ProviderUnavailable:
-            return Gpu(name, total_mb, free_mb, 0, False)
-        return Gpu(name, total_mb, free_mb, _external_mb(apps_csv, self._pid), True)
+            return Gpu(name, total_mb, free_mb, 0, False, self._index)
+        return Gpu(
+            name,
+            total_mb,
+            free_mb,
+            _external_mb(apps_csv, self._pid),
+            True,
+            self._index,
+        )
 
     def _run(self, args: list[str]) -> str:
         env = {**os.environ, "LC_ALL": "C"}
@@ -242,14 +315,18 @@ def _external_mb(apps_csv: str, pid: int | None) -> int:
     return total
 
 
-def get_provider(name: str = "auto") -> Provider:
-    """Return a working provider; ``auto`` picks fake, then NVML, then smi."""
+def get_provider(name: str = "auto", index: int = 0) -> Provider:
+    """Return a working provider; ``auto`` picks fake, then NVML, then smi.
+
+    ``index`` is the device to read; ``auto`` probes device 0 to find which
+    provider works, then returns that provider configured for ``index``.
+    """
     if name == "fake":
-        return FakeProvider()
+        return FakeProvider(index=index)
     if name == "nvml":
-        return NvmlProvider()
+        return NvmlProvider(index=index)
     if name == "smi":
-        return SmiProvider()
+        return SmiProvider(index=index)
     if name != "auto":
         raise ValueError(f"unknown GPU provider {name!r}; expected auto, fake, nvml or smi")
     attempts: list[str] = []
@@ -260,5 +337,5 @@ def get_provider(name: str = "auto") -> Provider:
         except ProviderUnavailable as exc:
             attempts.append(f"{provider.name} ({exc})")
             continue
-        return provider
+        return factory(index=index)
     raise ProviderUnavailable("no GPU provider available: " + "; ".join(attempts))

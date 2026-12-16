@@ -92,13 +92,13 @@ def _add_reservation(store: StateStore, vram_mb: int = 4096) -> Reservation:
 # 1
 
 
-def test_empty_directory_starts_from_version_1(tmp_path: Path) -> None:
+def test_empty_directory_starts_from_version_2(tmp_path: Path) -> None:
     home = tmp_path / "home"
     store = StateStore(home)
 
     state = store.read()
 
-    assert state["version"] == 1
+    assert state["version"] == 2
     assert state["reservations"] == {}
     assert state["waiters"] == {}
     assert stat.S_IMODE(home.stat().st_mode) == 0o700
@@ -170,7 +170,7 @@ def test_corrupt_json_is_backed_up_and_reset(
     with caplog.at_level(logging.WARNING, logger="vramq.state"):
         state = store.read()
 
-    assert state["version"] == 1
+    assert state["version"] == 2
     assert state["reservations"] == {}
     assert state["waiters"] == {}
     backups = list(home.glob("state.json.corrupt-*"))
@@ -263,7 +263,7 @@ def test_newer_version_is_rejected_untouched(tmp_path: Path) -> None:
     home = tmp_path / "home"
     store = StateStore(home)
     state = store.read()
-    state["version"] = 2
+    state["version"] = 3
     (home / "state.json").write_text(json.dumps(state), encoding="utf-8")
     before = (home / "state.json").read_bytes()
 

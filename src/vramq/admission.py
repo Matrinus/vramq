@@ -55,10 +55,19 @@ class _GpuView(Protocol):
     def external_known(self) -> bool: ...
 
 
-def _ahead(state: Mapping[str, Any], priority: int) -> int:
-    """Waiters that outrank a request arriving at the tail of its priority."""
+def _device_of(entry: Mapping[str, Any]) -> int:
+    """Device index of an entry; version-1 entries without ``device`` are 0."""
+    return int(entry.get("device", 0))
+
+
+def _ahead(state: Mapping[str, Any], priority: int, device: int) -> int:
+    """Waiters on ``device`` that outrank a request arriving at the tail of its priority."""
     waiters = state["waiters"]
-    return sum(1 for entry in waiters.values() if int(entry["priority"]) >= priority)
+    return sum(
+        1
+        for entry in waiters.values()
+        if int(entry["priority"]) >= priority and _device_of(entry) == device
+    )
 
 
 def evaluate(
@@ -67,22 +76,25 @@ def evaluate(
     gpu: _GpuView,
     *,
     margin_mb: int = DEFAULT_MARGIN_MB,
+    device: int = 0,
 ) -> Decision:
-    """Decide whether ``request`` fits right now; ``state`` is not modified."""
+    """Decide whether ``request`` fits on ``device`` right now; ``state`` is not modified."""
     if request.vram_mb <= 0:
         raise AdmissionError(f"vram_mb must be positive, got {request.vram_mb}")
     if margin_mb < 0:
         raise AdmissionError(f"margin_mb must not be negative, got {margin_mb}")
 
-    reservations = state["reservations"]
-    ahead = _ahead(state, request.priority)
+    reservations = [
+        entry for entry in state["reservations"].values() if _device_of(entry) == device
+    ]
+    ahead = _ahead(state, request.priority, device)
 
     total = gpu.total_mb
     free = gpu.free_mb
     if total is None or free is None:
         return Decision("wait", "VRAM is unknown", None, ahead, None)
 
-    committed = sum(int(entry["vram_mb"]) for entry in reservations.values())
+    committed = sum(int(entry["vram_mb"]) for entry in reservations)
     if gpu.external_known:
         our_used = max(0, (total - free) - gpu.external_mb)
         pending = max(0, committed - our_used)
@@ -99,7 +111,7 @@ def evaluate(
             ahead,
             budget,
         )
-    if any(bool(entry["exclusive"]) for entry in reservations.values()):
+    if any(bool(entry["exclusive"]) for entry in reservations):
         return Decision("wait", "an exclusive job holds the GPU", available, ahead, budget)
     if request.exclusive and reservations:
         return Decision("wait", "exclusive job needs an empty GPU", available, ahead, budget)
@@ -120,11 +132,11 @@ def evaluate(
     )
 
 
-def queue_order(state: Mapping[str, Any]) -> list[str]:
-    """Waiter ids sorted by descending priority, then by arrival (``seq``)."""
+def queue_order(state: Mapping[str, Any], *, device: int = 0) -> list[str]:
+    """Waiter ids on ``device`` sorted by descending priority, then by arrival (``seq``)."""
     waiters = state["waiters"]
     return sorted(
-        waiters,
+        (wid for wid, entry in waiters.items() if _device_of(entry) == device),
         key=lambda wid: (-int(waiters[wid]["priority"]), int(waiters[wid]["seq"])),
     )
 
@@ -134,13 +146,14 @@ def next_to_admit(
     gpu: _GpuView,
     *,
     margin_mb: int = DEFAULT_MARGIN_MB,
+    device: int = 0,
 ) -> str | None:
-    """The head of the queue if it fits now, otherwise ``None``.
+    """The head of the queue on ``device`` if it fits now, otherwise ``None``.
 
     Only the head is considered.  Admitting a smaller entry past a head that
     does not fit would starve that head forever, so the queue stops here.
     """
-    order = queue_order(state)
+    order = queue_order(state, device=device)
     if not order:
         return None
     head = order[0]
@@ -150,6 +163,6 @@ def next_to_admit(
         exclusive=bool(entry["exclusive"]),
         priority=int(entry["priority"]),
     )
-    if evaluate(request, state, gpu, margin_mb=margin_mb).verdict == "run":
+    if evaluate(request, state, gpu, margin_mb=margin_mb, device=device).verdict == "run":
         return head
     return None

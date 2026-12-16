@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypedDict
 
-CURRENT_VERSION = 1
+CURRENT_VERSION = 2
 DEFAULT_LOCK_TIMEOUT = 5.0
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,7 @@ class Reservation(TypedDict):
     seq: int
     command: list[str]
     started_at: str
+    device: int
 
 
 class Waiter(TypedDict):
@@ -55,6 +56,7 @@ class Waiter(TypedDict):
     seq: int
     command: list[str]
     since: str
+    device: int
 
 
 class State(TypedDict):
@@ -171,7 +173,7 @@ class StateStore:
 
     def read(self) -> State:
         with _exclusive(self._lock_path, timeout=self.lock_timeout):
-            state = self._load()
+            state, migrated = self._load()
             if self._prune(state):
                 state["updated_at"] = _iso(_now())
                 self._write(state)
@@ -179,12 +181,14 @@ class StateStore:
 
     def mutate(self, fn: Callable[[State], None]) -> State:
         with _exclusive(self._lock_path, timeout=self.lock_timeout):
-            state = self._load()
+            state, migrated = self._load()
             self._prune(state)
             before = copy.deepcopy(state)
             fn(state)
             self._prune(state)
-            if _content(state) == _content(before):
+            # A migrated v1 document is rewritten as v2 even when nothing
+            # else changed, so the next reader sees the current schema.
+            if _content(state) == _content(before) and not migrated:
                 return state
             state["updated_at"] = _iso(_now())
             self._write(state)
@@ -198,6 +202,7 @@ class StateStore:
         exclusive: bool,
         priority: int,
         command: list[str],
+        device: int = 0,
     ) -> Reservation:
         created: list[Reservation] = []
 
@@ -211,6 +216,7 @@ class StateStore:
                 seq=state["next_seq"],
                 command=list(command),
                 started_at=_iso(_now()),
+                device=device,
             )
             state["next_seq"] += 1
             state["reservations"][reservation["id"]] = reservation
@@ -233,6 +239,7 @@ class StateStore:
         exclusive: bool,
         priority: int,
         command: list[str],
+        device: int = 0,
     ) -> Waiter:
         created: list[Waiter] = []
 
@@ -246,6 +253,7 @@ class StateStore:
                 seq=state["next_seq"],
                 command=list(command),
                 since=_iso(_now()),
+                device=device,
             )
             state["next_seq"] += 1
             state["waiters"][waiter["id"]] = waiter
@@ -277,17 +285,21 @@ class StateStore:
             if rid not in state["reservations"] and rid not in state["waiters"]:
                 return rid
 
-    def _load(self) -> State:
+    def _load(self) -> tuple[State, bool]:
+        """Return the state and whether it was migrated from version 1."""
         try:
             raw = self._state_path.read_bytes()
         except FileNotFoundError:
-            return _empty_state()
+            return _empty_state(), False
         try:
             doc = json.loads(raw)
             _validate(doc)
         except ValueError as exc:
-            return self._recover(raw, str(exc))
-        return doc
+            return self._recover(raw, str(exc)), False
+        migrated = doc["version"] == 1
+        if migrated:
+            doc["version"] = CURRENT_VERSION
+        return doc, migrated
 
     def _recover(self, raw: bytes, reason: str) -> State:
         backup = self.home / f"state.json.corrupt-{_stamp(_now())}"
@@ -367,7 +379,7 @@ def _validate(doc: object) -> None:
         raise StateVersionError(
             f"state version {version} is newer than supported version {CURRENT_VERSION}"
         )
-    if version != CURRENT_VERSION:
+    if version < 1:
         raise ValueError(f"unsupported state version {version}")
     for key in ("reservations", "waiters"):
         if key not in doc:
@@ -380,3 +392,12 @@ def _validate(doc: object) -> None:
         raise ValueError("state field 'next_seq' is not an integer")
     if not isinstance(doc.get("updated_at"), str):
         doc["updated_at"] = _iso(_now())
+    for collection in ("reservations", "waiters"):
+        for entry in doc[collection].values():
+            if not isinstance(entry, dict):
+                raise ValueError(f"state field {collection!r} entries must be objects")
+            # Version 1 entries carry no device; treat them as device 0.
+            entry.setdefault("device", 0)
+            device = entry["device"]
+            if isinstance(device, bool) or not isinstance(device, int) or device < 0:
+                raise ValueError(f"state field {collection!r} entry device must be an int >= 0")
