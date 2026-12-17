@@ -341,6 +341,7 @@ def test_prune_drops_a_waiter_whose_process_is_gone(tmp_path: Path) -> None:
                     "seq": 99,
                     "command": ["gone"],
                     "since": "2026-12-06T00:00:00Z",
+                    "device": 0,
                 }
             }
         )
@@ -366,6 +367,7 @@ def test_prune_drops_a_lockless_reservation_once_its_process_is_dead(
                     "seq": 1,
                     "command": ["died"],
                     "started_at": "2026-12-06T00:00:00Z",
+                    "device": 0,
                 }
             }
         )

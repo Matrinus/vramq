@@ -94,6 +94,7 @@ def test_3_status_json_schema(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     doc = json.loads(result.stdout)
     assert set(doc) == {
+        "device",
         "provider",
         "gpu",
         "available_mb",
@@ -101,6 +102,7 @@ def test_3_status_json_schema(tmp_path: Path) -> None:
         "waiters",
         "counts",
     }
+    assert doc["device"] == 0
     assert set(doc["gpu"]) == {"total_mb", "free_mb", "external_mb", "external_known"}
     assert doc["counts"] == {"reservations": 1, "waiters": 1}
     assert len(doc["reservations"]) == 1

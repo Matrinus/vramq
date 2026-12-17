@@ -118,10 +118,17 @@ def test_smi_single_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(calls) == 2
 
 
-def test_smi_multi_gpu_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu.subprocess, "run", _smi((_fixture("multi.txt"), "", 0))[0])
-    with pytest.raises(gpu.ProviderUnavailable, match="multi-GPU"):
-        gpu.SmiProvider().read()
+def test_smi_multi_gpu_reads_selected_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``-i <index>`` selects one card; the rows of other cards are ignored."""
+    run, calls = _smi((_fixture("multi.txt"), "", 0), ("", "", 0))
+    monkeypatch.setattr(gpu.subprocess, "run", run)
+    snapshot = gpu.SmiProvider(pid=os.getpid(), index=1).read()
+    assert snapshot.name == "NVIDIA GeForce RTX 3060"
+    assert snapshot.total_mb == 12288
+    assert snapshot.free_mb == 12000
+    assert snapshot.index == 1
+    assert calls[0][:3] == ["nvidia-smi", "-i", "1"]
+    assert len(calls) == 2
 
 
 def test_smi_missing_binary(monkeypatch: pytest.MonkeyPatch) -> None:
