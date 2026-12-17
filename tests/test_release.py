@@ -108,7 +108,7 @@ def test_6_readme_has_an_honest_docker_section() -> None:
 def test_7_formula_skeleton_has_a_hash_of_a_real_sdist() -> None:
     text = FORMULA.read_text(encoding="utf-8")
     assert re.search(r"^class Vramq < Formula$", text, re.MULTILINE)
-    assert 'url "https://github.com/Matrinus/vramq/releases/download/v0.1.0/' in text
+    assert 'url "https://github.com/Matrinus/vramq/releases/download/v0.2.0/' in text
     assert 'license "MIT"' in text
     assert re.search(r'^\s*sha256 "[0-9a-f]{64}"$', text, re.MULTILINE)
     assert "Skeleton" in text and "not audited" in text

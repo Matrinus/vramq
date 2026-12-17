@@ -32,6 +32,10 @@ The default `auto` tries `fake` (only when `VRAMQ_FAKE_GPU` is set), then `nvml`
 then `smi`. A provider you name yourself is used or fails: if it cannot answer,
 the command exits 3 with that provider's reason instead of falling back.
 
+`run`, `status`, `queue`, `cancel` and `doctor` take `--device N` (default 0)
+and work on that one card; an index outside the provider's device count is
+exit 3.
+
 ## Install
 
 `vramq` 0.1.0 is on PyPI:
@@ -44,6 +48,9 @@ python -m pip install "vramq[gpu]"     # adds NVML
 The `[gpu]` extra installs `nvidia-ml-py`, which gives `vramq` the NVML API on a
 Linux NVIDIA host. Without it, `vramq` falls back to parsing `nvidia-smi`, and
 that fallback is also what a very old driver gets.
+
+The lines above install 0.1.0. 0.2.0 (multi-GPU) will appear on PyPI after its
+release; until then, install it from the git URL.
 
 A Homebrew tap comes later; the formula skeleton is in `packaging/homebrew/vramq.rb`
 and no tap exists yet.
@@ -64,6 +71,21 @@ The state lives in `/state`, which is a volume, so several containers see the
 same queue. This is a demonstration of the queue and of the shared state: the
 container cannot measure a card it cannot see, so it cannot queue work on a real
 GPU.
+
+## Multiple GPUs
+
+`vramq` sees every card and keeps one state file with a queue per card. With
+the `fake` provider, cards are separated by `;`, each part in the old
+`TOTAL,FREE` format:
+
+```bash
+export VRAMQ_FAKE_GPU="16000,16000;8000,6000"
+vramq status --device 1
+vramq run --device 1 --vram 6G -- python train.py
+```
+
+Every command takes `--device N` (default 0); an index outside the provider's
+device count is exit 3.
 
 ## How admission works
 
@@ -104,7 +126,6 @@ file written atomically under an `flock`. No daemon, no open port, no root.
 | Measure VRAM per process (as a number you get) | NVML gives per-process bytes only when it can account for them; `vramq` uses them for the balance, not for a report. |
 | Support MIG partitioning | MIG instances are detected but not partitioned in v0.1. |
 | Reserve VRAM | It reserves a place in the **queue**, never bytes on the card. A process that allocates more than it declared can still OOM. |
-| Handle more than one GPU | Device 0 only; the `nvidia-smi` fallback refuses a multi-GPU machine. |
 
 ## Integrations
 
@@ -185,18 +206,13 @@ suggests, cancel it with `vramq cancel <id>`, or pick another `--priority`.
 
 ## Status
 
-**Status: v0.1.0**
+**Status: v0.2.0**
 
-Z1–Z7 are done: CLI contract and exit codes, the state file with its lock and
-prune, the three GPU providers (`fake`, `nvml`, `smi`), the pure admission
-function with 100% branch coverage, the runner with its queue and exclusive
-mode, the `status`/`queue`/`cancel`/`doctor` commands, and a demo that needs no
-GPU. Z8 adds the CPU-only Docker image, the release workflow and the Homebrew
-formula skeleton.
-
-Nothing is published yet. The installer is the git URL above; PyPI publishing
-runs in the release workflow through OIDC, and the Homebrew tap
-starts after the first GitHub Release.
+0.1.0 is on PyPI. 0.2.0 adds multi-GPU support — `--device N` on every command,
+per-card queues and balances, NVML/SMI reading each card by index, and a state
+file (schema 2) that migrates automatically from v1 — and will be released
+later; no tag or publish has happened yet. The release workflow publishes to
+PyPI through OIDC when a `v0.2.0` tag is pushed.
 
 ## License
 

@@ -6,11 +6,11 @@ class Vramq < Formula
 
   desc "Serialise GPU jobs by VRAM budget on a single card"
   homepage "https://github.com/Matrinus/vramq"
-  url "https://github.com/Matrinus/vramq/releases/download/v0.1.0/vramq-0.1.0.tar.gz"
+  url "https://github.com/Matrinus/vramq/releases/download/v0.2.0/vramq-0.2.0.tar.gz"
   # sdist builds are not byte-reproducible, so a hash computed locally does not
   # match the asset CI builds. The release notes print the authoritative
   # sha256sum of every asset; paste it here before the tap goes live.
-  sha256 "742986e051376e35adcec6f4cf10d340cab2a8fa137711227cfabae22e68c0c4"
+  sha256 "55e2d7d53c52f589c42fdf14259c2d0c9aee25b44799450b83fa4a796b0b90a3"
   license "MIT"
 
   depends_on "python@3.12"
@@ -22,6 +22,6 @@ class Vramq < Formula
   end
 
   test do
-    assert_match "vramq 0.1.0", shell_output("#{bin}/vramq --version")
+    assert_match "vramq 0.2.0", shell_output("#{bin}/vramq --version")
   end
 end

@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-16
+
+Multi-GPU: every command works on one card, selected with `--device N`.
+
+### Added
+
+- `--device N` (default 0; a negative value exits 2) on `run`, `status`,
+  `queue`, `cancel` and `doctor`. An index outside the provider's device
+  count exits 3 with `device {N} not found ({count} devices)`.
+- Providers read each card by index: `fake` accepts `;`-separated
+  `VRAMQ_FAKE_GPU` (`"16000,16000;8000,6000"`), `nvml` resolves handles by
+  index, `smi` queries `nvidia-smi -i`; every provider has `device_count()`.
+- State schema 2: reservations and waiters carry `device`. A v1 file
+  migrates automatically on the next write with no data loss; a file newer
+  than this version is refused.
+- Admission, queue order and `cancel` filter by device, so one state file
+  holds a queue per card. `status` and `queue` show only the selected
+  card's entries, `doctor` reports `device: N of C`, and `status`/`queue`
+  `--json` carry a top-level `device`.
+
 ## [0.1.0] - 2026-12-07
 
 First release: a queue with a VRAM budget for one GPU.
