@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "vramq"
 version = "0.2.0"
-description = "Serialise GPU jobs by VRAM budget on a single card"
+description = "Serialise GPU jobs by VRAM budget, one queue per GPU card"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

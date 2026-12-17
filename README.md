@@ -1,6 +1,6 @@
 # vramq
 
-**Serialise GPU jobs by VRAM budget on a single card.** No daemon, no root, no OOM.
+**Serialise GPU jobs by VRAM budget — one queue per card.** No daemon, no root, no OOM.
 
 One 16 GB card, three processes: Ollama holding a 13 GB model, ComfyUI loading
 another one, a training run starting in between. Two of them load weights at the
