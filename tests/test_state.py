@@ -129,7 +129,12 @@ def test_two_reservations_get_sequence_numbers(tmp_path: Path) -> None:
 # 3
 
 
-def test_twenty_parallel_waiters_keep_distinct_sequences(tmp_path: Path) -> None:
+def test_twenty_parallel_waiters_keep_distinct_sequences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Twenty spawned interpreters on a slow CI runner can wait more than the
+    # default 5 s for the state lock; the children inherit this env var.
+    monkeypatch.setenv("VRAMQ_LOCK_TIMEOUT", "60")
     home = tmp_path / "home"
     store = StateStore(home)
     ctx = multiprocessing.get_context("spawn")
@@ -143,6 +148,8 @@ def test_twenty_parallel_waiters_keep_distinct_sequences(tmp_path: Path) -> None
         proc.start()
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline and len(store.read()["waiters"]) < 20:
+        if any(proc.exitcode not in (None, 0) for proc in procs):
+            break
         time.sleep(0.05)
 
     state = store.read()

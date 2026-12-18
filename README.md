@@ -38,7 +38,7 @@ exit 3.
 
 ## Install
 
-`vramq` 0.1.0 is on PyPI:
+`vramq` 0.2.0 is on PyPI:
 
 ```bash
 python -m pip install vramq            # or: pipx install vramq
@@ -49,8 +49,7 @@ The `[gpu]` extra installs `nvidia-ml-py`, which gives `vramq` the NVML API on a
 Linux NVIDIA host. Without it, `vramq` falls back to parsing `nvidia-smi`, and
 that fallback is also what a very old driver gets.
 
-The lines above install 0.1.0. 0.2.0 (multi-GPU) will appear on PyPI after its
-release; until then, install it from the git URL.
+0.1.0 stays available as `python -m pip install vramq==0.1.0`.
 
 A Homebrew tap comes later; the formula skeleton is in `packaging/homebrew/vramq.rb`
 and no tap exists yet.
@@ -208,11 +207,11 @@ suggests, cancel it with `vramq cancel <id>`, or pick another `--priority`.
 
 **Status: v0.2.0**
 
-0.1.0 is on PyPI. 0.2.0 adds multi-GPU support — `--device N` on every command,
-per-card queues and balances, NVML/SMI reading each card by index, and a state
-file (schema 2) that migrates automatically from v1 — and will be released
-later; no tag or publish has happened yet. The release workflow publishes to
-PyPI through OIDC when a `v0.2.0` tag is pushed.
+0.2.0 is released (tag `v0.2.0`, GitHub Release and PyPI; the release workflow
+publishes through OIDC on a `v*` tag). It adds multi-GPU support — `--device N`
+on every command, per-card queues and balances, NVML/SMI reading each card by
+index, and a state file (schema 2) that migrates automatically from v1.
+0.1.0 stays installable as `vramq==0.1.0`.
 
 ## License
 

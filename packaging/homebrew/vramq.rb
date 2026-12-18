@@ -4,13 +4,12 @@
 class Vramq < Formula
   include Language::Python::Virtualenv
 
-  desc "Serialise GPU jobs by VRAM budget on a single card"
+  desc "Serialise GPU jobs by VRAM budget, one queue per GPU card"
   homepage "https://github.com/Matrinus/vramq"
   url "https://github.com/Matrinus/vramq/releases/download/v0.2.0/vramq-0.2.0.tar.gz"
-  # sdist builds are not byte-reproducible, so a hash computed locally does not
-  # match the asset CI builds. The release notes print the authoritative
-  # sha256sum of every asset; paste it here before the tap goes live.
-  sha256 "55e2d7d53c52f589c42fdf14259c2d0c9aee25b44799450b83fa4a796b0b90a3"
+  # sha256 of the CI-built v0.2.0 sdist, copied from the release notes
+  # (sdist builds are not byte-reproducible; never use a local build here).
+  sha256 "c22ec544224ab4b23da4f6465e1f83da4be26485107d27d24edc5fc640561449"
   license "MIT"
 
   depends_on "python@3.12"
